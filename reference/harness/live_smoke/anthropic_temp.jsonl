@@ -1,0 +1,2 @@
+{"type": "header", "name": "live-anthropic-temp", "model": "claude-haiku-5-5", "provider": "anthropic", "out_dir": "runs", "mode": "sync", "flex_fallback": false}
+{"item_id":"a40","condition":"live","run":0,"seed":40,"messages":[{"role":"user","content":"Reply with the single word OK40."}],"params":{"temperature":0,"max_tokens":20}}

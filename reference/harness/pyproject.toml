@@ -1,0 +1,43 @@
+[project]
+name = "harness"
+version = "0.1.0"
+description = "Shared request router, cache, spend cap and logging for the hackathon paper repos."
+readme = "README.md"
+authors = [
+    { name = "Cyrus", email = "86699936+cyrusae@users.noreply.github.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "anthropic>=2.16.0",
+    "httpx>=0.29.0",
+    "openai>=3.60.0",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "rich>=15.0.0",
+    "trackio>=0.45,<1.0",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+harness = "harness.cli:app"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "modal>=1.6.4",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.6",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]

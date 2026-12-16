@@ -1,0 +1,4 @@
+# Scratch repo root for live API verification. Hard budget $0.05 in total.
+batch_cap_usd = 0.01
+checkpoint_usd = 0.04
+batch_poll_s = 30

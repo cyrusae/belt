@@ -1,0 +1,3 @@
+{"type": "header", "name": "live-anthropic-sync", "model": "claude-haiku-5-5", "provider": "anthropic", "out_dir": "runs", "mode": "sync", "flex_fallback": false}
+{"item_id":"a0","condition":"live","run":0,"seed":0,"messages":[{"role":"user","content":"Reply with the single word OK0."}],"params":{"max_tokens":20}}
+{"item_id":"a1","condition":"live","run":0,"seed":1,"messages":[{"role":"user","content":"Reply with the single word OK1."}],"params":{"max_tokens":20}}

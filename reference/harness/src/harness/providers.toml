@@ -1,0 +1,180 @@
+# Inference providers the harness knows about. All of them speak the
+# OpenAI-compatible chat API, so one client handles every provider.
+# A repo's harness.toml can add or override entries under [providers.<name>].
+
+[openrouter]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+supports_cost_in_response = true   # send usage.include, read usage.cost
+supports_provider_pin = true       # provider.only plus allow_fallbacks=false
+supports_pricing_api = true        # GET /models lists per-token prices
+supports_service_tier = true       # flex mode
+supports_batch_api = true          # batch mode (POST /batches)
+requires_pin = true                # every batch must name its provider(s)
+supports_decisions = true          # POST /api/alpha/decisions (System One models such as TypeSafe Jev)
+pin_style = "body"                 # provider: {only: [...], allow_fallbacks: false}
+
+[hf]
+base_url = "https://router.huggingface.co/v1"
+api_key_env = "HF_TOKEN"
+supports_cost_in_response = false  # (HF still returned usage.cost live; it is read when present)
+supports_provider_pin = true
+supports_pricing_api = true        # GET /v1/models lists providers and their prices
+requires_pin = true
+pin_style = "model_suffix"         # "Qwen/Qwen2.5-7B-Instruct:novita"; sync mode only
+
+[local]
+# Ollama, LM Studio or a local vLLM. No key needed.
+base_url_env = "HARNESS_LOCAL_BASE_URL"
+base_url_default = "http://localhost:11434/v1"
+supports_cost_in_response = false
+supports_provider_pin = false
+supports_pricing_api = false
+free = true
+
+[modal]
+# A vLLM OpenAI-compatible server deployed on Modal.
+base_url_env = "MODAL_VLLM_BASE_URL"
+api_key_env = "MODAL_VLLM_API_KEY"
+api_key_optional = true
+supports_cost_in_response = false
+supports_provider_pin = false
+supports_pricing_api = false
+billing = "gpu_time"  # Modal bills GPU seconds; the harness estimates cost from wall time
+
+[anthropic]
+# Native Anthropic Messages API (anthropic SDK), paid from Anthropic API credits. Not OpenAI-compatible.
+api = "anthropic"                   # selects the Messages API code path (harness/anthropic_api.py)
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+supports_cost_in_response = false   # Anthropic returns usage only: cost is computed from usage x price_table
+supports_provider_pin = false       # no routing: the pin is implicit; the served model id is logged
+supports_pricing_api = false
+supports_service_tier = false       # no flex tier
+supports_batch_api = true           # Message Batches API (50% off)
+requires_pin = false
+price_table_date = "2026-11-03"     # date the prices below were taken from Anthropic's published pricing
+batch_discount = 0.5                # Message Batches: 50% of the standard price
+cache_write_5m_mult = 1.25          # prompt-cache write (5 minute TTL) vs input price
+cache_write_1h_mult = 2.0           # prompt-cache write (1 hour TTL)
+cache_read_mult = 0.1               # prompt-cache read
+
+# USD per million tokens. `thinking`: "adaptive" (thinking.type adaptive + output_config.effort) or
+# "budget" (thinking.type enabled + budget_tokens). `efforts`: effort levels the model accepts.
+# `can_disable`: thinking can be switched off. `sampling`: temperature/top_p/top_k are accepted.
+# Optional `long_threshold` / `long_input` / `long_output`: higher rates when the prompt is longer.
+[anthropic.price_table."claude-fable-5-2"]
+input = 8.0
+output = 40.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = false
+sampling = false
+
+[anthropic.price_table."claude-fable-5-1"]
+input = 10.0
+output = 50.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = false
+sampling = false
+
+[anthropic.price_table."claude-fable-5"]
+input = 10.0
+output = 50.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = false
+sampling = false
+
+[anthropic.price_table."claude-opus-5-5"]
+input = 4.0
+output = 20.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = false
+sampling = false
+
+[anthropic.price_table."claude-opus-5"]
+input = 5.0
+output = 25.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = true
+sampling = false
+
+[anthropic.price_table."claude-opus-4-8"]
+input = 5.0
+output = 25.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = true
+sampling = true
+
+[anthropic.price_table."claude-opus-4-7"]
+input = 5.0
+output = 25.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = true
+sampling = true
+
+[anthropic.price_table."claude-opus-4-6"]
+input = 5.0
+output = 25.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "max"]
+can_disable = true
+sampling = true
+
+[anthropic.price_table."claude-sonnet-5-5"]
+input = 2.0
+output = 10.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = false
+sampling = false          # API 400 "temperature: Extra inputs are not permitted" (grounding-gap, 2026-12-02)
+
+[anthropic.price_table."claude-sonnet-5"]
+input = 2.0
+output = 10.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = true
+sampling = true
+
+[anthropic.price_table."claude-sonnet-4-6"]
+input = 3.0
+output = 15.0
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "max"]
+can_disable = true
+sampling = true
+
+[anthropic.price_table."claude-haiku-5-5"]
+input = 0.10
+output = 0.50
+long_threshold = 100000   # prompts above 100K tokens: the long rates apply to the whole request
+long_input = 0.50
+long_output = 2.50
+thinking = "adaptive"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = true        # but only at effort <= high (the harness sends no effort when disabled)
+sampling = false          # API 400 "temperature: Extra inputs are not permitted" (grounding-gap, 2026-12-02)
+
+[anthropic.price_table."claude-opus-4-5-20251101"]
+# Added 2026-12-02 at grounding-gap's request; the API lists it under this dated id. $5/$25 per MTok.
+input = 5.0
+output = 25.0
+thinking = "budget"
+efforts = ["low", "medium", "high", "max"]
+can_disable = true
+sampling = true
+
+[anthropic.price_table."claude-haiku-4-5"]
+input = 1.0
+output = 5.0
+thinking = "budget"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+can_disable = true
+sampling = true

@@ -1,0 +1,91 @@
+{
+  "batch": "live-anthropic-think-high",
+  "account": "cyrus",
+  "config": {
+    "batch": {
+      "name": "live-anthropic-think-high",
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "provider_pin": null,
+      "reasoning": {
+        "effort": "high"
+      },
+      "out_dir": "runs",
+      "mode": "sync",
+      "split_think_tags": null,
+      "flex_fallback": false,
+      "concurrency": null,
+      "timeout_s": null,
+      "max_retries": null,
+      "circuit_breaker": null
+    },
+    "n_requests": 1,
+    "estimate": {
+      "n_requests": 1,
+      "n_cached": 0,
+      "n_to_run": 1,
+      "input_tokens": 13,
+      "worst_output_tokens": 1024,
+      "typical_output_tokens": 512,
+      "worst_usd": 0.0005133,
+      "typical_usd": 0.00025729999999999997,
+      "expected_usd": 0.00025729999999999997,
+      "mode": "sync",
+      "priced": true,
+      "batch_cap_usd": 10.0,
+      "exceeds_cap": false,
+      "source": "anthropic",
+      "spent_usd": 2.76e-05,
+      "budget_usd": null,
+      "remaining_after_usd": null,
+      "exceeds_budget": false,
+      "account": "cyrus",
+      "personal_budget_usd": null,
+      "personal_spent_usd": 0.0,
+      "personal_remaining_after_usd": null,
+      "exceeds_personal_budget": false
+    },
+    "approved": false
+  },
+  "started": "2026-12-03T06:12:31.165+00:00",
+  "ended": "2026-12-03T06:12:32.377+00:00",
+  "state": "finished",
+  "status": "completed",
+  "counts": {
+    "total": 1,
+    "done": 1,
+    "errors": 0,
+    "cached": 0,
+    "spend_usd": 1.29e-05,
+    "est_remaining_usd": 0.0,
+    "last_error": null
+  },
+  "total_cost_usd": 1.29e-05,
+  "extra": {
+    "anthropic": {
+      "mapping_version": "openrouter-equivalent-v1",
+      "reasoning_setting": {
+        "effort": "high"
+      },
+      "sent_for_last_request": {
+        "thinking": {
+          "type": "adaptive",
+          "display": "summarized"
+        },
+        "output_config": {
+          "effort": "high"
+        }
+      },
+      "thinking_mode": "adaptive",
+      "price_table_date": "2026-11-03",
+      "batch_discount": 1.0,
+      "served_models": [
+        "claude-haiku-5-5"
+      ]
+    },
+    "warnings": {
+      "seed_ignored": "The Messages API has no seed parameter; request seeds are not sent."
+    }
+  },
+  "not_run": 0
+}
