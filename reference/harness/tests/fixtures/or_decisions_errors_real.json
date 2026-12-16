@@ -1,0 +1,6 @@
+{
+ "_note": "Real error bodies from POST /api/alpha/decisions (2026-12-01); user_id scrubbed.",
+ "pin_mismatch_404": {"error": {"message": "No allowed providers are available for the selected model. Providers serving typesafe/jev-1.14-20261014: typesafe, but your request's provider.only preference permits only: deepinfra.", "code": 404, "metadata": {"available_providers": ["typesafe"], "requested_providers": ["deepinfra"], "failed_routing_step": "Filter by Allowed Providers"}}},
+ "bad_question_type_400": {"error": {"message": "Invalid discriminator value. Expected 'noul' | 'choice' | 'score' | 'box'", "code": 400}, "user_id": "user_SCRUBBED"},
+ "chat_to_decision_model_400": {"error": {"message": "typesafe/jev-1.14 is a decisions model and cannot be used with the chat/completions endpoint. Use the /api/alpha/decisions endpoint instead.", "code": 400}, "user_id": "user_SCRUBBED"}
+}

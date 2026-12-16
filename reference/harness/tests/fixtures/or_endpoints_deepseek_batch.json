@@ -1,0 +1,32 @@
+{
+ "data": {
+  "id": "deepseek/deepseek-v4.1-flash:batch",
+  "name": "DeepSeek: DeepSeek V4.1 Flash (batch)",
+  "endpoints": [
+   {
+    "name": "Sail Research | deepseek/deepseek-v4.1-flash-20260910:batch",
+    "model_id": "deepseek/deepseek-v4.1-flash:batch",
+    "provider_name": "Sail Research",
+    "tag": "sail-research/fp4",
+    "service_tier": null,
+    "status": 0
+   },
+   {
+    "name": "Together | deepseek/deepseek-v4.1-flash-20260910:batch",
+    "model_id": "deepseek/deepseek-v4.1-flash:batch",
+    "provider_name": "Together",
+    "tag": "together",
+    "service_tier": null,
+    "status": 0
+   },
+   {
+    "name": "DeepInfra | deepseek/deepseek-v4.1-flash-20260910:batch",
+    "model_id": "deepseek/deepseek-v4.1-flash:batch",
+    "provider_name": "DeepInfra",
+    "tag": "deepinfra/fp8",
+    "service_tier": null,
+    "status": 0
+   }
+  ]
+ }
+}

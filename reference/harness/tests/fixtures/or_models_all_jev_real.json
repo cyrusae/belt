@@ -1,0 +1,111 @@
+{
+ "data": [
+  {
+   "id": "typesafe/jev-1.14",
+   "canonical_slug": "typesafe/jev-1.14-20261014",
+   "hugging_face_id": null,
+   "name": "TypeSafe: Jev 1.14",
+   "created": 1792021417,
+   "description": "Jev 1.14 is the latest version of Jev, TypeSafe's structured decision model and the first of its System One models. System One models make fast, structured decisions for software, returning...",
+   "context_length": 262144,
+   "architecture": {
+    "modality": "text+image->decisions",
+    "input_modalities": [
+     "text",
+     "image"
+    ],
+    "output_modalities": [
+     "decisions"
+    ],
+    "tokenizer": "Other",
+    "instruct_type": null
+   },
+   "pricing": {
+    "prompt": "0.000000042",
+    "completion": "0"
+   },
+   "top_provider": {
+    "context_length": 262144,
+    "max_completion_tokens": 235929,
+    "is_moderated": false
+   },
+   "per_request_limits": null,
+   "supported_parameters": [],
+   "default_parameters": {},
+   "supported_voices": null,
+   "knowledge_cutoff": null,
+   "expiration_date": null,
+   "links": {
+    "details": "/api/v1/models/typesafe/jev-1.14-20261014/endpoints"
+   },
+   "endpoints": [
+    "/api/alpha/decisions"
+   ],
+   "benchmarks": {
+    "design_arena": [],
+    "artificial_analysis": {
+     "intelligence_index": null,
+     "coding_index": null,
+     "agentic_index": null,
+     "finance_and_accounting_index": null,
+     "strategy_and_ops_index": null,
+     "legal_index": null,
+     "healthcare_and_medical_index": null,
+     "engineering_index": null,
+     "economics_index": null,
+     "cyber_index": null,
+     "openness_index": null,
+     "multilingual_index": null,
+     "decision_index": 66.2
+    }
+   }
+  },
+  {
+   "id": "scaledown/toolcall:free",
+   "canonical_slug": "scaledown/toolcall-20261201",
+   "hugging_face_id": null,
+   "name": "ScaleDown: Toolcall (free)",
+   "created": 1796133865,
+   "description": "Toolcall is a Constrained Decoding Model (CDM) from ScaleDown. ScaleDown Toolcall is constrained to the tools you supply, so it never generates text or content: it only returns the tool...",
+   "context_length": 1000000,
+   "architecture": {
+    "modality": "text->text",
+    "input_modalities": [
+     "text"
+    ],
+    "output_modalities": [
+     "text"
+    ],
+    "tokenizer": "Other",
+    "instruct_type": null
+   },
+   "pricing": {
+    "prompt": "0",
+    "completion": "0"
+   },
+   "top_provider": {
+    "context_length": 1000000,
+    "max_completion_tokens": 900000,
+    "is_moderated": false
+   },
+   "per_request_limits": null,
+   "supported_parameters": [
+    "tool_choice",
+    "tools"
+   ],
+   "default_parameters": {},
+   "supported_voices": null,
+   "knowledge_cutoff": null,
+   "expiration_date": null,
+   "links": {
+    "details": "/api/v1/models/scaledown/toolcall-20261201/endpoints"
+   },
+   "endpoints": [
+    "/api/v1/chat/completions",
+    "/api/v1/completions",
+    "/api/v1/messages",
+    "/api/v1/responses"
+   ]
+  }
+ ]
+}

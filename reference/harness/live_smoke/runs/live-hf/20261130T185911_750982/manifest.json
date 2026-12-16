@@ -1,0 +1,53 @@
+{
+  "batch": "live-hf",
+  "config": {
+    "batch": {
+      "name": "live-hf",
+      "model": "meta-llama/Llama-3.2-3B-Instruct",
+      "provider": "hf",
+      "provider_pin": [
+        "parasail"
+      ],
+      "reasoning": null,
+      "out_dir": "runs",
+      "mode": "sync",
+      "flex_fallback": false,
+      "concurrency": null,
+      "timeout_s": null,
+      "max_retries": null,
+      "circuit_breaker": null
+    },
+    "n_requests": 2,
+    "estimate": {
+      "n_requests": 2,
+      "n_cached": 0,
+      "n_to_run": 2,
+      "input_tokens": 16,
+      "worst_output_tokens": 40,
+      "typical_output_tokens": 20,
+      "worst_usd": 1.4000000000000001e-05,
+      "typical_usd": 7.4e-06,
+      "expected_usd": 7.4e-06,
+      "mode": "sync",
+      "priced": true,
+      "batch_cap_usd": 0.01,
+      "exceeds_cap": false
+    },
+    "approved": false
+  },
+  "started": "2026-11-30T18:59:11.751+00:00",
+  "ended": "2026-11-30T18:59:36.304+00:00",
+  "state": "finished",
+  "counts": {
+    "total": 2,
+    "done": 2,
+    "errors": 2,
+    "cached": 0,
+    "spend_usd": 0.0,
+    "est_remaining_usd": 0.0,
+    "last_error": "RateLimitError: Error code: 429 - Provider returned error"
+  },
+  "total_cost_usd": 0.0,
+  "extra": {},
+  "not_run": 0
+}

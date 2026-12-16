@@ -1,0 +1,74 @@
+{
+  "batch": "live-anthropic-sync",
+  "account": "cyrus",
+  "config": {
+    "batch": {
+      "name": "live-anthropic-sync",
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "provider_pin": null,
+      "reasoning": null,
+      "out_dir": "runs",
+      "mode": "sync",
+      "split_think_tags": null,
+      "flex_fallback": false,
+      "concurrency": null,
+      "timeout_s": null,
+      "max_retries": null,
+      "circuit_breaker": null
+    },
+    "n_requests": 2,
+    "estimate": {
+      "n_requests": 2,
+      "n_cached": 2,
+      "n_to_run": 0,
+      "input_tokens": 0,
+      "worst_output_tokens": 0,
+      "typical_output_tokens": 0,
+      "worst_usd": 0.0,
+      "typical_usd": 0.0,
+      "expected_usd": 0.0,
+      "mode": "sync",
+      "priced": true,
+      "batch_cap_usd": 10.0,
+      "exceeds_cap": false,
+      "source": "anthropic",
+      "spent_usd": 8.8e-06,
+      "budget_usd": null,
+      "remaining_after_usd": null,
+      "exceeds_budget": false,
+      "account": "cyrus",
+      "personal_budget_usd": null,
+      "personal_spent_usd": 0.0,
+      "personal_remaining_after_usd": null,
+      "exceeds_personal_budget": false
+    },
+    "approved": false
+  },
+  "started": "2026-12-03T06:12:11.445+00:00",
+  "ended": "2026-12-03T06:12:11.799+00:00",
+  "state": "finished",
+  "status": "completed",
+  "counts": {
+    "total": 2,
+    "done": 2,
+    "errors": 0,
+    "cached": 2,
+    "spend_usd": 0.0,
+    "est_remaining_usd": 0.0,
+    "last_error": null
+  },
+  "total_cost_usd": 0.0,
+  "extra": {
+    "anthropic": {
+      "mapping_version": "openrouter-equivalent-v1",
+      "reasoning_setting": null,
+      "sent_for_last_request": {},
+      "thinking_mode": "adaptive",
+      "price_table_date": "2026-11-03",
+      "batch_discount": 1.0,
+      "served_models": []
+    }
+  },
+  "not_run": 0
+}

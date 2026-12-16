@@ -1,0 +1,106 @@
+╭───────────────────── Traceback (most recent call last) ──────────────────────╮
+│ /Users/watcher/GitHere/2026-hf-hackathon/harness/src/harness/cli.py:50 in    │
+│ run                                                                          │
+│                                                                              │
+│    47 │   """Run a batchfile."""                                             │
+│    48 │   settings = Settings.load(config)                                   │
+│    49 │   try:                                                               │
+│ ❱  50 │   │   result = run_batch(Batch.from_file(batchfile),                 │
+│       approve=approve, settings=settings)                                    │
+│    51 │   except RefusedToRun as exc:                                        │
+│    52 │   │   console.print(f"[red]Not run:[/red] {exc}")                    │
+│    53 │   │   raise typer.Exit(1) from exc                                   │
+│                                                                              │
+│ /Users/watcher/GitHere/2026-hf-hackathon/harness/src/harness/runner.py:157   │
+│ in run_batch                                                                 │
+│                                                                              │
+│   154 │   resume_dir: Path | None = None,                                    │
+│   155 ) -> BatchResult:                                                      │
+│   156 │   """Blocking version of arun_batch for scripts."""                  │
+│ ❱ 157 │   return asyncio.run(arun_batch(batch, approve, settings, transport, │
+│       resume_dir))                                                           │
+│   158                                                                        │
+│                                                                              │
+│ /Users/watcher/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib │
+│ /python3.12/asyncio/runners.py:195 in run                                    │
+│                                                                              │
+│   192 │   │   │   "asyncio.run() cannot be called from a running event       │
+│       loop")                                                                 │
+│   193 │                                                                      │
+│   194 │   with Runner(debug=debug, loop_factory=loop_factory) as runner:     │
+│ ❱ 195 │   │   return runner.run(main)                                        │
+│   196                                                                        │
+│   197                                                                        │
+│   198 def _cancel_all_tasks(loop):                                           │
+│                                                                              │
+│ /Users/watcher/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib │
+│ /python3.12/asyncio/runners.py:118 in run                                    │
+│                                                                              │
+│   115 │   │                                                                  │
+│   116 │   │   self._interrupt_count = 0                                      │
+│   117 │   │   try:                                                           │
+│ ❱ 118 │   │   │   return self._loop.run_until_complete(task)                 │
+│   119 │   │   except exceptions.CancelledError:                              │
+│   120 │   │   │   if self._interrupt_count > 0:                              │
+│   121 │   │   │   │   uncancel = getattr(task, "uncancel", None)             │
+│                                                                              │
+│ /Users/watcher/.local/share/uv/python/cpython-3.12.13-macos-aarch64-none/lib │
+│ /python3.12/asyncio/base_events.py:691 in run_until_complete                 │
+│                                                                              │
+│    688 │   │   if not future.done():                                         │
+│    689 │   │   │   raise RuntimeError('Event loop stopped before Future      │
+│        completed.')                                                          │
+│    690 │   │                                                                 │
+│ ❱  691 │   │   return future.result()                                        │
+│    692 │                                                                     │
+│    693 │   def stop(self):                                                   │
+│    694 │   │   """Stop running the event loop.                               │
+│                                                                              │
+│ /Users/watcher/GitHere/2026-hf-hackathon/harness/src/harness/runner.py:126   │
+│ in arun_batch                                                                │
+│                                                                              │
+│   123 │   ticker = asyncio.create_task(_ticker(ctx))                         │
+│   124 │   state = None                                                       │
+│   125 │   try:                                                               │
+│ ❱ 126 │   │   await mode.run(ctx)                                            │
+│   127 │   except BatchApiError as exc:                                       │
+│   128 │   │   state = "failed"                                               │
+│   129 │   │   record.manifest_extra["error"] = str(exc)                      │
+│                                                                              │
+│ /Users/watcher/GitHere/2026-hf-hackathon/harness/src/harness/modes/batch.py: │
+│ 72 in run                                                                    │
+│                                                                              │
+│    69 │   │   │   │   │   await self._submit(ctx, [(k, r[0]) for k, r in     │
+│       to_send.items()])                                                      │
+│    70 │   │   │   for part in parts:                                         │
+│    71 │   │   │   │   if not part.get("collected"):                          │
+│ ❱  72 │   │   │   │   │   await self._finish_part(ctx, part, by_hash)        │
+│    73 │                                                                      │
+│    74 │   def _unique_requests(self, ctx) -> dict[str, list]:                │
+│    75 │   │   by_hash: dict[str, list] = {}                                  │
+│                                                                              │
+│ /Users/watcher/GitHere/2026-hf-hackathon/harness/src/harness/modes/batch.py: │
+│ 183 in _finish_part                                                          │
+│                                                                              │
+│   180 │   │   return results                                                 │
+│   181 │                                                                      │
+│   182 │   async def _finish_part(self, ctx, part, by_hash) -> None:          │
+│ ❱ 183 │   │   info = await self._poll(ctx, part)                             │
+│   184 │   │   results = await self._fetch_results(part)                      │
+│   185 │   │   done_before = self._already_logged(ctx)                        │
+│   186 │   │   parsed: dict[str, dict] = {}                                   │
+│                                                                              │
+│ /Users/watcher/GitHere/2026-hf-hackathon/harness/src/harness/modes/batch.py: │
+│ 152 in _poll                                                                 │
+│                                                                              │
+│   149 │   │   │   │   await asyncio.sleep(delay)                             │
+│   150 │   │   │   │   continue                                               │
+│   151 │   │   │   if resp.status_code >= 400:                                │
+│ ❱ 152 │   │   │   │   raise BatchApiError(f"Polling batch {part['id']}       │
+│       failed: HTTP {resp.status_code}")                                      │
+│   153 │   │   │   delay = wait                                               │
+│   154 │   │   │   data = resp.json()                                         │
+│   155 │   │   │   part["status"] = data.get("status")                        │
+╰──────────────────────────────────────────────────────────────────────────────╯
+BatchApiError: Polling batch batch-1796065244-OkzoyGfJidN9AenQuSqD failed: HTTP 
+404

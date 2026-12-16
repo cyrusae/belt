@@ -1,0 +1,22 @@
+{
+ "model": "typesafe/jev-1.14-20261014",
+ "answers": {
+  "grammatical": {
+   "type": "noul",
+   "noul": 0.04
+  }
+ },
+ "usage": {
+  "input_tokens": 316,
+  "output_tokens": 22,
+  "cost": 1.3272e-05,
+  "is_byok": false,
+  "cost_details": {
+   "upstream_inference_cost": 1.3272e-05,
+   "upstream_inference_prompt_cost": 1.3272e-05,
+   "upstream_inference_completions_cost": 0
+  }
+ },
+ "id": "gen-dec-SCRUBBED",
+ "provider": "TypeSafe"
+}

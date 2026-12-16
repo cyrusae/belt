@@ -1,0 +1,3 @@
+{"type": "header", "name": "live-hf", "model": "meta-llama/Llama-3.2-3B-Instruct", "provider": "hf", "provider_pin": ["parasail"], "out_dir": "runs", "mode": "sync", "flex_fallback": false}
+{"item_id":"s0","condition":"live","run":0,"seed":0,"messages":[{"role":"user","content":"Reply with the single word OK0."}],"params":{"temperature":0,"max_tokens":20}}
+{"item_id":"s1","condition":"live","run":0,"seed":1,"messages":[{"role":"user","content":"Reply with the single word OK1."}],"params":{"temperature":0,"max_tokens":20}}

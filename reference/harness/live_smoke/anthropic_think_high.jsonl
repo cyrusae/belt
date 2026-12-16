@@ -1,0 +1,2 @@
+{"type": "header", "name": "live-anthropic-think-high", "model": "claude-haiku-5-5", "provider": "anthropic", "reasoning": {"effort": "high"}, "out_dir": "runs", "mode": "sync", "flex_fallback": false}
+{"item_id":"t0","condition":"live","run":0,"seed":0,"messages":[{"role":"user","content":"What is 17 * 23 + 19? Answer with just the number."}],"params":{"max_tokens":1024}}

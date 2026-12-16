@@ -1,0 +1,13 @@
+{
+  "total": 1,
+  "done": 1,
+  "errors": 0,
+  "cached": 0,
+  "spend_usd": 4.4e-06,
+  "est_remaining_usd": 0.0,
+  "last_error": null,
+  "state": "finished",
+  "status": "completed",
+  "heartbeat": "2026-12-03T06:12:18.176+00:00",
+  "run_dir": "/Users/watcher/GitHere/2026-hf-hackathon/harness/live_smoke/runs/live-anthropic-reason/20261203T061217_444795"
+}

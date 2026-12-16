@@ -1,0 +1,22 @@
+{
+ "object": "list",
+ "data": [
+  {
+   "id": "meta-llama/Llama-3.2-3B-Instruct",
+   "object": "model",
+   "owned_by": "meta-llama",
+   "providers": [
+    {
+     "provider": "parasail",
+     "status": "live",
+     "context_length": 131072,
+     "pricing": {
+      "input": 0.05,
+      "output": 0.33
+     },
+     "provider_name": "Parasail"
+    }
+   ]
+  }
+ ]
+}
