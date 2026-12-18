@@ -105,3 +105,12 @@ def test_a_link_needs_the_properties_to_appear_in_the_source_response():
     assert codes(prompt, "word: ability\nproperties: Skill, test,  athlete, practice")
     assert not codes(prompt, "word: ability\nproperties: skill, exam, athlete, practice")
     assert not codes("no label line", "anything")
+
+
+def test_split_properties_reads_the_last_properties_line():
+    from belt.importers.link_sources import split_properties, unit_text_key
+
+    text = "properties: hug, friends, joy, sun\nword: ability\n**Properties:** Skill, *test* , a-b"
+    assert split_properties(text) == ["Skill", "test", "a-b"]
+    assert split_properties("no such line") == []
+    assert unit_text_key(" Rabbit’s  Foot ") == "rabbit s foot"
