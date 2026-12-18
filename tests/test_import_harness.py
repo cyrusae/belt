@@ -114,3 +114,29 @@ def test_split_properties_reads_the_last_properties_line():
     assert split_properties(text) == ["Skill", "test", "a-b"]
     assert split_properties("no such line") == []
     assert unit_text_key(" Rabbit’s  Foot ") == "rabbit s foot"
+
+
+def test_template_pattern_matches_renderings_only():
+    from belt.importers.recover import template_pattern
+
+    pat = template_pattern("For '{word}', list four.\nWord: {word}\nProperties: {properties}")
+    assert pat.fullmatch("For 'joy', list four.\nWord: joy\nProperties: a, b")
+    assert not pat.fullmatch("For 'joy', list four.\nWord: grief\nProperties: a, b")
+    assert not pat.fullmatch("For 'joy', list five.\nWord: joy\nProperties: a, b")
+
+
+def test_skeleton_keeps_shared_lines_and_marks_varying_ones():
+    from belt.importers.recover import skeleton
+
+    assert skeleton(["Rate it.\nWord: joy.", "Rate it.\nWord: grief."]) == [
+        "Rate it.", {"start": "Word: ", "end": "."},
+    ]  # fmt: skip
+
+
+def test_model_slug_groups_route_spellings():
+    from belt.importers.recover import model_slug
+
+    assert model_slug("anthropic/claude-haiku-5.5") == model_slug("claude-haiku-5-5")
+    assert model_slug("deepseek-ai/DeepSeek-V4.1-Flash-1017") == "deepseek-v4-1-flash-1017"
+    assert model_slug("lmstudio-community/Meta-Llama-3.1-70B-Instruct-GGUF:Q8_0") == "llama-3-1-70b"
+    assert model_slug("google/gemini-3.1-flash-lite-preview") != model_slug("gemini-3.1-flash-lite")
