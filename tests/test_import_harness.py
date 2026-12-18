@@ -83,3 +83,25 @@ def test_import_is_idempotent(conn):
     again = Importer(conn, FIXTURE, "smoke").run(batch_dirs=["."])
     assert again.runs == 0 and again.skipped_runs == 19
     assert count(conn, "SELECT count(*) FROM response") == before
+
+
+def test_propose_sources_takes_the_longest_matching_stem():
+    from belt.importers.link_sources import propose_sources
+
+    elicitation = {1: "exp1-gen-gemma-3-4b-it", 2: "exp1-gen-gemma-3-4b-it-temp0.55"}
+    coding = {
+        10: "exp1-code-gemma-3-4b-it-flashlite",
+        11: "exp1-code-gemma-3-4b-it-temp0.55-flashlite",
+        12: "exp1-code-gemma-3-4b-it-temp0.55",
+        13: "exp1-recode-gemma-3-4b-it-flashlite",
+    }
+    assert propose_sources(coding, elicitation) == {10: 1, 11: 2, 12: 2}
+
+
+def test_a_link_needs_the_properties_to_appear_in_the_source_response():
+    from belt.importers.link_sources import codes
+
+    prompt = "Classify each property.\n\nAbstract word: ability\nProperties: skill, test, athlete"
+    assert codes(prompt, "word: ability\nproperties: Skill, test,  athlete, practice")
+    assert not codes(prompt, "word: ability\nproperties: skill, exam, athlete, practice")
+    assert not codes("no label line", "anything")
