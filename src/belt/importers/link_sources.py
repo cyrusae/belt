@@ -167,6 +167,51 @@ def link_external(conn: psycopg.Connection, project: str, prefix: str = "upstrea
     return stats
 
 
+def link_gold(conn: psycopg.Connection, project: str, item_set: str) -> Counter:
+    """Point calibration items at the gold-standard rows (`word|property`) they ask about."""
+    stats: Counter = Counter()
+    project_id = conn.execute("SELECT id FROM project WHERE slug = %s", (project,)).fetchone()[0]
+    gold = {}
+    for item_id, key in conn.execute(
+        "SELECT i.id, i.item_key FROM item i JOIN item_set s ON s.id = i.item_set_id "
+        "JOIN source x ON x.id = s.source_id WHERE s.slug = %s "
+        "AND (x.project_id = %s OR x.project_id IS NULL)",
+        (item_set, project_id),
+    ):
+        word, _, prop = key.partition("|")
+        gold[(word, unit_text_key(prop))] = item_id
+    refs = set()
+    for item_id, key, body in conn.execute(
+        'SELECT li.id, li.item_key, q.body FROM "order" o JOIN protocol p ON p.id = o.protocol_id '
+        "JOIN lot l ON l.order_id = o.id JOIN lot_item li ON li.lot_id = l.id "
+        "JOIN request q ON q.id = li.request_id "
+        "WHERE p.project_id = %s AND o.kind = 'calibration'",
+        (project_id,),
+    ):
+        stats["items_examined"] += 1
+        parts = key.split("|")
+        if "state" in (body or {}):  # one pair per request: `index|word|property`
+            word, props = parts[-2], [parts[-1]]
+        else:  # a chat prompt listing several properties: `word|chunk`
+            word = parts[0]
+            props = listed_properties(((body or {}).get("messages") or [{}])[-1].get("content"))
+        hits = [gold[(word, unit_text_key(x))] for x in props if (word, unit_text_key(x)) in gold]
+        if props and len(hits) == len(props):
+            refs.update((item_id, h) for h in hits)
+            stats["items_linked"] += 1
+        else:
+            stats["items_not_fully_matched"] += 1
+    conn.execute("CREATE TEMP TABLE new_ref (lot_item_id bigint, item_id bigint)")
+    with conn.cursor().copy("COPY new_ref FROM STDIN") as copy:
+        for row in refs:
+            copy.write_row(row)
+    stats["refs_added"] = conn.execute(
+        "INSERT INTO lot_item_ref SELECT * FROM new_ref ON CONFLICT DO NOTHING"
+    ).rowcount
+    conn.commit()
+    return stats
+
+
 PROPS_LINE = re.compile(r"^\s*\**\s*properties\s*\**\s*:", re.IGNORECASE)
 
 
@@ -273,12 +318,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project", required=True)
     p.add_argument("--units-for", metavar="CONDITION",
                    help="link items of this harness condition to word-property units instead")
+    p.add_argument("--gold", metavar="ITEM_SET",
+                   help="point calibration items at rows of this item set instead")
     p.add_argument("--external", action="store_true",
                    help="link coding items to imported external responses instead")
     args = p.parse_args(argv)
     with db.connect() as conn:
         db.migrate(conn)
-        if args.external:
+        if args.gold:
+            stats = link_gold(conn, args.project, args.gold)
+        elif args.external:
             stats = link_external(conn, args.project)
         elif args.units_for:
             stats = link_units(conn, args.project, args.units_for)
