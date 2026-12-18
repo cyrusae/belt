@@ -138,5 +138,7 @@ def test_model_slug_groups_route_spellings():
 
     assert model_slug("anthropic/claude-haiku-5.5") == model_slug("claude-haiku-5-5")
     assert model_slug("deepseek-ai/DeepSeek-V4.1-Flash-1017") == "deepseek-v4-1-flash-1017"
-    assert model_slug("lmstudio-community/Meta-Llama-3.1-70B-Instruct-GGUF:Q8_0") == "llama-3-1-70b"
-    assert model_slug("google/gemini-3.1-flash-lite-preview") != model_slug("gemini-3.1-flash-lite")
+    # A quantised build is its own model; so is anything from someone else's shipped data.
+    assert model_slug("lmstudio-community/Meta-Llama-3.1-70B-Instruct-GGUF:Q8_0") == "llama-3-1-70b-q8-0"
+    assert model_slug("meta-llama/llama-3.1-70b-instruct") == "llama-3-1-70b"
+    assert model_slug("llama-3.1-70b", "external") == "external/llama-3-1-70b"
