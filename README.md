@@ -29,6 +29,21 @@ skaffold delete              # remove it
 
 The nodes pull from the registry with the credentials in `/etc/rancher/k3s/registries.yaml` (the `k3s_registry` Ansible role), so the manifests need no image pull secret.
 
+### Database and backfill
+
+The schema is plain SQL in `migrations/`, applied in name order by `belt.db`. For local work, Postgres runs from `compose.yaml` on port 54329:
+
+```sh
+docker compose up -d
+uv run python -m belt.db    # apply migrations
+uv run python -m belt.importers.harness ../2026-hf-hackathon/grounding-gap \
+    --project grounding-gap --kinds grounding-gap
+```
+
+The importer reads a repo that used the old harness (`runs/<batch>/<timestamp>/`) and maps it to orders, lots, runs, requests and responses. It can be run again safely: runs already imported are skipped. Whatever it cannot place is counted in the `import_gap` table.
+
+The importer tests need that Postgres and are skipped without it.
+
 Tests and lint run locally:
 
 ```sh
