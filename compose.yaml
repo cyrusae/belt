@@ -1,0 +1,22 @@
+# Local Postgres for development and backfill work. Not how belt runs on the cluster.
+#   docker compose up -d
+#   export BELT_DSN=postgresql://belt:belt@localhost:54329/belt
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: belt
+      POSTGRES_PASSWORD: belt
+      POSTGRES_DB: belt
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - belt-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U belt -d belt"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  belt-pg:
