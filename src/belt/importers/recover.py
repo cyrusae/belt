@@ -128,25 +128,44 @@ def recover_templates(conn: psycopg.Connection, project: str, prompts: Path | No
     return stats
 
 
-def model_slug(route_model_id: str) -> str:
-    """A normalised name for grouping route ids. A proposal, not a fact."""
-    s = route_model_id.lower().split("/")[-1].split(":")[0].replace(".", "-")
+def model_slug(route_model_id: str, api_provider: str | None = None) -> str:
+    """A normalised name for grouping route ids. A proposal, not a fact.
+
+    Two rules come from the project owner (2026-12-18): a quantised build is a different
+    model from the full-precision one, and models in someone else's shipped data are never
+    grouped with our own.
+    """
+    name, _, tag = route_model_id.lower().partition(":")
+    s = name.split("/")[-1].replace(".", "-")
     s = re.sub(r"-(gguf|instruct|a3b)(?=-|$)", "", s)
     s = re.sub(r"-20\d{6}$", "", s)
-    return re.sub(r"^(meta|openai)-(?=llama|gpt)", "", s)
+    s = re.sub(r"^(meta|openai)-(?=llama|gpt)", "", s)
+    if tag:
+        s += "-" + tag.replace("_", "-")
+    return f"external/{s}" if api_provider == "external" else s
 
 
 def propose_models(conn: psycopg.Connection) -> Counter:
+    """(Re)propose identities for every setup whose model has not been reviewed."""
     stats: Counter = Counter()
-    for setup_id, route_id in conn.execute(
-        "SELECT id, route_model_id FROM setup WHERE model_id IS NULL"
+    conn.execute(
+        "UPDATE setup SET model_id = NULL WHERE model_id IN "
+        "(SELECT id FROM model WHERE NOT reviewed)"
+    )
+    conn.execute("DELETE FROM model WHERE NOT reviewed")
+    for setup_id, route_id, api_provider in conn.execute(
+        "SELECT id, route_model_id, api_provider FROM setup WHERE model_id IS NULL"
     ).fetchall():
         model_id = conn.execute(
             "INSERT INTO model (slug, basis) VALUES (%s, 'normalised route id') "
             "ON CONFLICT (slug) DO UPDATE SET slug = EXCLUDED.slug RETURNING id",
-            (model_slug(route_id),),
+            (model_slug(route_id, api_provider),),
         ).fetchone()[0]
-        conn.execute("UPDATE setup SET model_id = %s WHERE id = %s", (model_id, setup_id))
+        tag = route_id.partition(":")[2] or None
+        conn.execute(
+            "UPDATE setup SET model_id = %s, precision = COALESCE(precision, %s) WHERE id = %s",
+            (model_id, tag, setup_id),
+        )
         stats["setups_assigned"] += 1
     conn.commit()
     stats["models"] = conn.execute("SELECT count(*) FROM model").fetchone()[0]
