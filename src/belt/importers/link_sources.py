@@ -115,12 +115,115 @@ def link(conn: psycopg.Connection, project: str, log=lambda _: None) -> Counter:
     return stats
 
 
+PROPS_LINE = re.compile(r"^\s*\**\s*properties\s*\**\s*:", re.IGNORECASE)
+
+
+def unit_text_key(text: str) -> str:
+    """Lower case, letters and digits only, single spaces (grounding-gap's norm_key)."""
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", str(text).lower()).split())
+
+
+def split_properties(response_text: str | None) -> list[str]:
+    """The comma-separated entries of the last "properties:" line. Strict parse only."""
+    last = None
+    for line in (response_text or "").splitlines():
+        m = PROPS_LINE.match(line)
+        if m:
+            last = line[m.end():]
+    if last is None:
+        return []
+    return [p for p in (x.strip().strip("*_").strip() for x in last.split(",")) if p]
+
+
+def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counter:
+    """Give coding items keyed `...|word|property` a unit, and each unit its source responses."""
+    stats: Counter = Counter()
+    project_id = conn.execute("SELECT id FROM project WHERE slug = %s", (project,)).fetchone()[0]
+    derivation_id = conn.execute(
+        "INSERT INTO derivation (project_id, slug, parser, parser_version, note) "
+        "VALUES (%s, 'word-property', 'belt.importers.link_sources.split_properties', '1', %s) "
+        "ON CONFLICT (project_id, slug) DO UPDATE SET slug = EXCLUDED.slug RETURNING id",
+        (project_id, "Last 'properties:' line split on commas; no lenient recovery."),
+    ).fetchone()[0]
+
+    found: dict[str, set[int]] = defaultdict(set)
+    rows = conn.execute(
+        'SELECT DISTINCT li.item_key, r.id, r.response_text FROM "order" o '
+        "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
+        "JOIN lot_item li ON li.lot_id = l.id "
+        "JOIN response r ON r.request_id = li.request_id AND r.status = 'ok' "
+        "WHERE p.project_id = %s AND o.kind = 'elicitation'",
+        (project_id,),
+    )
+    for word, response_id, text in rows:
+        stats["source_responses_parsed"] += 1
+        for prop in split_properties(text):
+            found[f"{word}\t{unit_text_key(prop)}"].add(response_id)
+
+    items = conn.execute(
+        'SELECT li.id, li.item_key FROM "order" o JOIN protocol p ON p.id = o.protocol_id '
+        "JOIN lot l ON l.order_id = o.id JOIN lot_item li ON li.lot_id = l.id "
+        "WHERE p.project_id = %s AND o.facets->>'condition' = %s AND li.source_unit_id IS NULL",
+        (project_id, condition),
+    ).fetchall()
+    keys: dict[str, list[int]] = defaultdict(list)
+    for item_id, item_key in items:
+        parts = item_key.split("|")
+        if len(parts) < 3:
+            stats["items_with_unreadable_label"] += 1
+            continue
+        keys[f"{parts[-2]}\t{unit_text_key(parts[-1])}"].append(item_id)
+    stats["items_examined"] = len(items)
+
+    conn.execute("CREATE TEMP TABLE new_unit (unit_key text)")
+    with conn.cursor().copy("COPY new_unit FROM STDIN") as copy:
+        for key in keys:
+            copy.write_row((key,))
+    conn.execute(
+        "INSERT INTO unit (derivation_id, unit_key, facets) "
+        "SELECT %s, unit_key, jsonb_build_object('word', split_part(unit_key, E'\t', 1), "
+        "'property', split_part(unit_key, E'\t', 2)) FROM new_unit "
+        "ON CONFLICT (derivation_id, unit_key) DO NOTHING",
+        (derivation_id,),
+    )
+    unit_ids = dict(
+        conn.execute(
+            "SELECT unit_key, id FROM unit WHERE derivation_id = %s", (derivation_id,)
+        ).fetchall()
+    )
+    conn.execute("CREATE TEMP TABLE item_unit (lot_item_id bigint, unit_id bigint)")
+    with conn.cursor().copy("COPY item_unit FROM STDIN") as copy:
+        for key, item_ids in keys.items():
+            for item_id in item_ids:
+                copy.write_row((item_id, unit_ids[key]))
+    conn.execute(
+        "UPDATE lot_item li SET source_unit_id = k.unit_id FROM item_unit k "
+        "WHERE k.lot_item_id = li.id"
+    )
+    with conn.cursor().copy("COPY unit_source (unit_id, response_id) FROM STDIN") as copy:
+        for key in keys:
+            for response_id in found.get(key, ()):
+                copy.write_row((unit_ids[key], response_id))
+                stats["unit_source_links"] += 1
+    conn.commit()
+    stats["units"] = len(keys)
+    stats["units_with_a_source_response"] = sum(1 for k in keys if k in found)
+    stats["items_given_a_unit"] = sum(len(v) for v in keys.values())
+    return stats
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--project", required=True)
+    p.add_argument("--units-for", metavar="CONDITION",
+                   help="link items of this harness condition to word-property units instead")
     args = p.parse_args(argv)
     with db.connect() as conn:
-        stats = link(conn, args.project, log=lambda m: print(m, flush=True))
+        db.migrate(conn)
+        if args.units_for:
+            stats = link_units(conn, args.project, args.units_for)
+        else:
+            stats = link(conn, args.project, log=lambda m: print(m, flush=True))
     for key, n in sorted(stats.items()):
         print(f"{key}: {n}")
     return 0
