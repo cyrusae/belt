@@ -391,26 +391,29 @@ class Importer:
         )  # fmt: skip
         self.report.runs += 1
 
-        # Responses this run collected itself. Identical requests in one batch share one.
-        collected = {}
-        for row in rows:
-            if row.get("status") != "cached":
-                collected[row["request_hash"]] = row
-        if collected:
+        # Responses this run collected itself: one per paid call. A batch that holds the same
+        # request several times sent it several times, so each call keeps its own response.
+        paid = [(key, row) for key, row in items.items() if row.get("status") != "cached"]
+        ids = [r[0] for r in self.conn.execute(
+            "SELECT nextval(pg_get_serial_sequence('response', 'id')) FROM generate_series(1, %s)",
+            (len(paid),),
+        )] if paid else []  # fmt: skip
+        own = {key: response_id for (key, _), response_id in zip(paid, ids, strict=True)}
+        if paid:
             with self.conn.cursor().copy(
-                "COPY response (request_id, run_id, status, response_text, reasoning_text, "
+                "COPY response (id, request_id, run_id, status, response_text, reasoning_text, "
                 "finish_reason, error, prompt_tokens, completion_tokens, reasoning_tokens, "
                 "cost_usd, cost_source, served_by, served_model, service_tier, started_at, "
                 "ended_at, extra) FROM STDIN"
             ) as copy:
-                for request_hash, row in collected.items():
+                for key, row in paid:
                     more = {k: row[k] for k in (
                         "latency_ms", "attempts", "reasoning_kind", "reasoning_tokens_source",
                         "cache_read_tokens", "cache_write_tokens", "stop_reason",
                         "decision_answers", "reasoning_details",
                     ) if row.get(k) is not None}  # fmt: skip
                     copy.write_row((
-                        self.known[request_hash][0], run_id,
+                        own[key], self.known[row["request_hash"]][0], run_id,
                         "ok" if row.get("status") == "ok" else "error",
                         _txt(row.get("response_text")), _txt(row.get("reasoning_content")),
                         row.get("finish_reason"), _txt(row.get("error")), row.get("prompt_tokens"),
@@ -419,29 +422,23 @@ class Importer:
                         row.get("served_model"), row.get("service_tier"),
                         row.get("timestamp_start"), row.get("timestamp_end"), _js(more),
                     ))  # fmt: skip
-            self.report.responses += len(collected)
-        mine = {}
-        for request_id, response_id, status in self.conn.execute(
-            "SELECT request_id, id, status FROM response WHERE run_id = %s", (run_id,)
-        ):
-            mine[request_id] = (response_id, status)
+            self.report.responses += len(paid)
 
         unknown = 0
         with self.conn.cursor().copy(
             "COPY run_item (run_id, lot_item_id, outcome, response_id) FROM STDIN"
         ) as copy:
             for key, row in items.items():
-                entry = self.known[row["request_hash"]]
                 if row.get("status") == "cached":
-                    outcome, response_id = "cached", entry[1]
+                    outcome, response_id = "cached", self.known[row["request_hash"]][1]
                     unknown += response_id is None
                 else:
-                    response_id, status = mine[entry[0]]
-                    outcome = status
+                    outcome = "ok" if row.get("status") == "ok" else "error"
+                    response_id = own[key]
                 copy.write_row((run_id, item_ids[key], outcome, response_id))
-        for request_hash, row in collected.items():
+        for key, row in paid:
             if row.get("status") == "ok":
-                self.known[request_hash][1] = mine[self.known[request_hash][0]][0]
+                self.known[row["request_hash"]][1] = own[key]
         self.report.run_items += len(items)
         if unknown:
             self.gap("cached_from_unknown_origin", unknown, path=run_dir)
