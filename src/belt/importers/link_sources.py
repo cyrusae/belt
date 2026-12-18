@@ -115,6 +115,58 @@ def link(conn: psycopg.Connection, project: str, log=lambda _: None) -> Counter:
     return stats
 
 
+def link_external(conn: psycopg.Connection, project: str, prefix: str = "upstream-gen-") -> Counter:
+    """Link coding items to imported external responses, by subject label and property match.
+
+    External responses carry a parsed property list (`extra.properties`) and no text.
+    """
+    stats: Counter = Counter()
+    project_id = conn.execute("SELECT id FROM project WHERE slug = %s", (project,)).fetchone()[0]
+    answers = {}
+    for slug, word, sample, response_id, props in conn.execute(
+        'SELECT o.slug, li.item_key, li.sample_index, r.id, r.extra->\'properties\' FROM "order" o '
+        "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
+        "JOIN lot_item li ON li.lot_id = l.id JOIN response r ON r.request_id = li.request_id "
+        "WHERE p.project_id = %s AND p.label = 'external' AND o.kind = 'elicitation'",
+        (project_id,),
+    ):
+        answers[(slug.removeprefix(prefix), sample, word)] = (
+            response_id, {unit_text_key(x) for x in props or []},
+        )  # fmt: skip
+    found = []
+    for item_id, key, prompt in conn.execute(
+        'SELECT li.id, li.source_key, q.body->\'messages\'->-1->>\'content\' FROM "order" o '
+        "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
+        "JOIN lot_item li ON li.lot_id = l.id JOIN request q ON q.id = li.request_id "
+        "WHERE p.project_id = %s AND o.kind = 'coding' AND li.source_key IS NOT NULL "
+        "AND li.source_response_id IS NULL AND li.source_unit_id IS NULL",
+        (project_id,),
+    ):
+        parts = key.split("#")[0].split("|")
+        stats["items_examined"] += 1
+        if len(parts) != 3 or not parts[1].isdigit():
+            stats["items_with_unreadable_label"] += 1
+            continue
+        hit = answers.get((parts[0], int(parts[1]), parts[2]))
+        if hit is None:
+            stats["items_with_no_external_response"] += 1
+        elif (props := listed_properties(prompt)) and {unit_text_key(x) for x in props} <= hit[1]:
+            found.append((item_id, hit[0]))
+        else:
+            stats["items_where_properties_did_not_match"] += 1
+    conn.execute("CREATE TEMP TABLE ext_link (lot_item_id bigint, response_id bigint)")
+    with conn.cursor().copy("COPY ext_link FROM STDIN") as copy:
+        for row in found:
+            copy.write_row(row)
+    conn.execute(
+        "UPDATE lot_item li SET source_response_id = k.response_id "
+        "FROM ext_link k WHERE k.lot_item_id = li.id"
+    )
+    conn.commit()
+    stats["items_linked"] = len(found)
+    return stats
+
+
 PROPS_LINE = re.compile(r"^\s*\**\s*properties\s*\**\s*:", re.IGNORECASE)
 
 
@@ -148,16 +200,16 @@ def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counte
 
     found: dict[str, set[int]] = defaultdict(set)
     rows = conn.execute(
-        'SELECT DISTINCT li.item_key, r.id, r.response_text FROM "order" o '
+        'SELECT DISTINCT li.item_key, r.id, r.response_text, r.extra->\'properties\' FROM "order" o '
         "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
         "JOIN lot_item li ON li.lot_id = l.id "
         "JOIN response r ON r.request_id = li.request_id AND r.status = 'ok' "
         "WHERE p.project_id = %s AND o.kind = 'elicitation'",
         (project_id,),
     )
-    for word, response_id, text in rows:
+    for word, response_id, text, parsed in rows:
         stats["source_responses_parsed"] += 1
-        for prop in split_properties(text):
+        for prop in parsed if parsed is not None else split_properties(text):
             found[f"{word}\t{unit_text_key(prop)}"].add(response_id)
 
     items = conn.execute(
@@ -200,14 +252,18 @@ def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counte
         "UPDATE lot_item li SET source_unit_id = k.unit_id FROM item_unit k "
         "WHERE k.lot_item_id = li.id"
     )
-    with conn.cursor().copy("COPY unit_source (unit_id, response_id) FROM STDIN") as copy:
-        for key in keys:
+    conn.execute("CREATE TEMP TABLE new_source (unit_id bigint, response_id bigint)")
+    with conn.cursor().copy("COPY new_source FROM STDIN") as copy:
+        for key, unit_id in unit_ids.items():
             for response_id in found.get(key, ()):
-                copy.write_row((unit_ids[key], response_id))
-                stats["unit_source_links"] += 1
+                copy.write_row((unit_id, response_id))
+    stats["unit_source_links_added"] = conn.execute(
+        "INSERT INTO unit_source SELECT unit_id, response_id FROM new_source "
+        "ON CONFLICT DO NOTHING"
+    ).rowcount
     conn.commit()
-    stats["units"] = len(keys)
-    stats["units_with_a_source_response"] = sum(1 for k in keys if k in found)
+    stats["units"] = len(unit_ids)
+    stats["units_with_a_source_response"] = sum(1 for k in unit_ids if k in found)
     stats["items_given_a_unit"] = sum(len(v) for v in keys.values())
     return stats
 
@@ -217,10 +273,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--project", required=True)
     p.add_argument("--units-for", metavar="CONDITION",
                    help="link items of this harness condition to word-property units instead")
+    p.add_argument("--external", action="store_true",
+                   help="link coding items to imported external responses instead")
     args = p.parse_args(argv)
     with db.connect() as conn:
         db.migrate(conn)
-        if args.units_for:
+        if args.external:
+            stats = link_external(conn, args.project)
+        elif args.units_for:
             stats = link_units(conn, args.project, args.units_for)
         else:
             stats = link(conn, args.project, log=lambda m: print(m, flush=True))
