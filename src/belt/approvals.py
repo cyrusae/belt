@@ -1,0 +1,699 @@
+"""Plans and approvals: how belt asks before it spends.
+
+Design: Notion, "Approval layer". The rules this module holds to:
+
+* The approval target is a plan: lots, an allocation for each, and a total ceiling. The
+  plan's hash covers all of it, so what was approved is exactly what may run.
+* Agents can create a plan and ask. Only a tap forwarded by the approval bot can approve.
+  There is no function here that approves without a tap.
+* Unanswered means no. A pending request never becomes approved by waiting.
+* An edit is a new plan that supersedes the old one. The new card shows the difference.
+* A tap on a card whose hash is no longer current does nothing. Repeat taps are harmless.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import psycopg
+
+from belt.bot import Bot, BotError
+
+HASH_PREFIX = 12  # characters of the hash that travel in a button (rtfc's contract)
+CARD_LOT_LINES = 12  # lots listed on the card itself; the rest go in the thread
+DEFAULT_EXPIRY = timedelta(hours=24)
+
+APPROVE = {"action": "approve", "label": "Approve", "style": "success"}
+DENY = {"action": "deny", "label": "Deny", "style": "danger"}
+PAUSE_ALL = {"action": "pause_all", "label": "Pause all", "style": "danger"}
+RESUME = {"action": "resume", "label": "Resume", "style": "success"}
+
+
+class NotAllowed(ValueError):
+    """A request belt refuses. The message is written for the agent that made it."""
+
+
+def _money(value) -> str:
+    return f"${Decimal(value):,.2f}"
+
+
+def plan_hash(lots: list[dict], ceiling_usd) -> str:
+    """Hash of everything an approval binds to. `lots`: lot_hash, allocation_usd,
+    depends_on (lot hashes), hold_after."""
+    body = {
+        "ceiling_usd": f"{Decimal(ceiling_usd):.4f}",
+        "lots": sorted(
+            (
+                {
+                    "lot": x["lot_hash"],
+                    "allocation_usd": f"{Decimal(x['allocation_usd']):.4f}",
+                    "depends_on": sorted(x.get("depends_on", [])),
+                    "hold_after": bool(x.get("hold_after", False)),
+                }
+                for x in lots
+            ),
+            key=lambda x: x["lot"],
+        ),
+    }
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def create_plan(
+    conn: psycopg.Connection,
+    project: str,
+    lots: list[dict],
+    ceiling_usd,
+    *,
+    funding_source: str | None = None,
+    requester: dict | None = None,
+    note: str | None = None,
+    supersedes: int | None = None,
+) -> int:
+    """Record a plan as a draft. `lots`: lot_id, allocation_usd, and optionally depends_on
+    (lot ids) and hold_after. Creating a plan asks nobody; see request_approval."""
+    if not lots:
+        raise NotAllowed("A plan needs at least one lot.")
+    row = conn.execute("SELECT id FROM project WHERE slug = %s", (project,)).fetchone()
+    if row is None:
+        raise NotAllowed(f"There is no project called {project!r}.")
+    project_id = row[0]
+    ids = [x["lot_id"] for x in lots]
+    if len(set(ids)) != len(ids):
+        raise NotAllowed("A lot is listed twice in this plan.")
+    known = dict(
+        conn.execute(
+            'SELECT l.id, l.content_hash FROM lot l JOIN "order" o ON o.id = l.order_id '
+            "JOIN protocol p ON p.id = o.protocol_id WHERE p.project_id = %s AND l.id = ANY(%s)",
+            (project_id, ids),
+        ).fetchall()
+    )
+    missing = sorted(set(ids) - set(known))
+    if missing:
+        raise NotAllowed(f"These lots are not in project {project!r}: {missing}.")
+    total = sum(Decimal(str(x["allocation_usd"])) for x in lots)
+    if total > Decimal(str(ceiling_usd)):
+        raise NotAllowed(
+            f"The lots' allocations add up to {_money(total)}, which is more than the "
+            f"plan's ceiling of {_money(ceiling_usd)}. Raise the ceiling or lower an allocation."
+        )
+    for x in lots:
+        outside = sorted(set(x.get("depends_on", [])) - set(ids))
+        if outside:
+            raise NotAllowed(f"Lot {x['lot_id']} depends on lots outside this plan: {outside}.")
+    digest = plan_hash(
+        [
+            {
+                "lot_hash": known[x["lot_id"]],
+                "allocation_usd": x["allocation_usd"],
+                "depends_on": [known[d] for d in x.get("depends_on", [])],
+                "hold_after": x.get("hold_after", False),
+            }
+            for x in lots
+        ],
+        ceiling_usd,
+    )
+    existing = conn.execute(
+        "SELECT id FROM plan WHERE project_id = %s AND content_hash = %s", (project_id, digest)
+    ).fetchone()
+    if existing:
+        return existing[0]
+    plan_id = conn.execute(
+        "INSERT INTO plan (project_id, content_hash, ceiling_usd, funding_source, requester, "
+        "note, supersedes_id) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
+        (project_id, digest, ceiling_usd, funding_source, json.dumps(requester or {}), note,
+         supersedes),
+    ).fetchone()[0]  # fmt: skip
+    conn.cursor().executemany(
+        "INSERT INTO plan_lot (plan_id, lot_id, allocation_usd, depends_on, hold_after) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        [(plan_id, x["lot_id"], x["allocation_usd"], x.get("depends_on", []),
+          x.get("hold_after", False)) for x in lots],
+    )  # fmt: skip
+    conn.commit()
+    return plan_id
+
+
+# ---- the card ------------------------------------------------------------------------------
+
+
+def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT l.id, l.content_hash, l.n_items, l.params, o.id, o.slug, o.kind, "
+        "s.route_model_id, s.api_provider, s.inference_provider, pl.allocation_usd, "
+        "pl.hold_after, p.slug, p.label, p.registered_at "
+        'FROM plan_lot pl JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
+        "JOIN setup s ON s.id = o.setup_id JOIN protocol p ON p.id = o.protocol_id "
+        "WHERE pl.plan_id = %s ORDER BY o.slug, l.id",
+        (plan_id,),
+    ).fetchall()
+    keys = ("lot_id", "lot_hash", "n_items", "params", "order_id", "order", "kind", "model",
+            "api_provider", "inference_provider", "allocation_usd", "hold_after", "protocol",
+            "label", "registered_at")  # fmt: skip
+    return [dict(zip(keys, row, strict=True)) for row in rows]
+
+
+def shared_name(names: list[str]) -> tuple[str, str]:
+    """The start and end every name shares, cut at a separator. ("", "") if too short to help."""
+    if len(names) < 2:
+        return "", ""
+    prefix = os.path.commonprefix(names)
+    prefix = prefix[: max(prefix.rfind("-"), prefix.rfind("_")) + 1]
+    rest = [n[len(prefix):] for n in names]
+    suffix = os.path.commonprefix([r[::-1] for r in rest])[::-1]
+    cut = min((i for i in (suffix.find("-"), suffix.find("_")) if i >= 0), default=len(suffix))
+    suffix = suffix[cut:]
+    return (prefix if len(prefix) >= 4 else ""), (suffix if len(suffix) >= 4 else "")
+
+
+def _lot_line(x: dict, prefix: str = "", suffix: str = "") -> str:
+    route = x["api_provider"] + (f">{x['inference_provider']}" if x["inference_provider"] else "")
+    hold = "  [hold after]" if x["hold_after"] else ""
+    name = x["order"][len(prefix):len(x["order"]) - len(suffix)] or x["order"]
+    return (f"{name[:46]}\n  {x['model']} via {route} · {x['n_items']} items · "
+            f"{_money(x['allocation_usd'])}{hold}")  # fmt: skip
+
+
+def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> list[str]:
+    """What changed between two plans, as lines for a card."""
+    lines = []
+    if Decimal(old_ceiling) != Decimal(new_ceiling):
+        lines.append(f"ceiling {_money(old_ceiling)} -> {_money(new_ceiling)}")
+    before = {x["lot_id"]: x for x in old}
+    after = {x["lot_id"]: x for x in new}
+    old_by_order = {x["order_id"]: x for x in old if x["lot_id"] not in after}
+    changed = 0
+    for lot_id, x in after.items():
+        if lot_id in before:
+            if before[lot_id]["allocation_usd"] != x["allocation_usd"]:
+                lines.append(f"{x['order'][:40]}: allocation "
+                             f"{_money(before[lot_id]['allocation_usd'])} -> "
+                             f"{_money(x['allocation_usd'])}")  # fmt: skip
+            continue
+        prior = old_by_order.pop(x["order_id"], None)
+        if prior is None:
+            lines.append(f"added: {x['order'][:50]} ({x['n_items']} items)")
+            continue
+        changed += 1
+        parts = []
+        if prior["n_items"] != x["n_items"]:
+            parts.append(f"items {prior['n_items']} -> {x['n_items']}")
+        for key in sorted(set(prior["params"]) | set(x["params"])):
+            if prior["params"].get(key) != x["params"].get(key):
+                parts.append(f"{key} {prior['params'].get(key)} -> {x['params'].get(key)}")
+        if prior["allocation_usd"] != x["allocation_usd"]:
+            parts.append(f"allocation {_money(prior['allocation_usd'])} -> "
+                         f"{_money(x['allocation_usd'])}")  # fmt: skip
+        lines.append(f"changed: {x['order'][:40]}: {', '.join(parts) or 'different requests'}")
+    lines += [f"removed: {x['order'][:50]}" for x in old_by_order.values()]
+    unchanged = sum(1 for lot_id in after if lot_id in before)
+    lines.insert(0, f"{changed} changed, {unchanged} unchanged, of {len(after)} lots")
+    return lines
+
+
+def _history(conn: psycopg.Connection, plan_id: int, lot_ids: list[int]) -> list[str]:
+    rows = conn.execute(
+        "SELECT r.status, count(DISTINCT pl.lot_id), max(r.decided_at) FROM approval_request r "
+        "JOIN plan_lot pl ON pl.plan_id = r.plan_id WHERE r.plan_id <> %s "
+        "AND pl.lot_id = ANY(%s) AND r.status IN ('approved', 'denied') GROUP BY 1 ORDER BY 1",
+        (plan_id, lot_ids),
+    ).fetchall()
+    return [f"{n} of these {len(lot_ids)} lots were in a plan {status} earlier "
+            f"(last {when:%Y-%m-%d %H:%M} UTC)" for status, n, when in rows]  # fmt: skip
+
+
+def _requester_lines(requester: dict) -> list[dict]:
+    trust = {"token": "verified", "client": "client", "model": "claimed", "agent": "claimed"}
+    return [{"label": key, "value": str(requester[key])[:120], "trust": level}
+            for key, level in trust.items() if requester.get(key)]  # fmt: skip
+
+
+def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
+                    expires_at: datetime) -> tuple[dict, list[dict], dict]:  # fmt: skip
+    """The ask for a plan, sections that overflow into the thread, and the numbers shown."""
+    plan = conn.execute(
+        "SELECT p.content_hash, p.ceiling_usd, p.funding_source, p.requester, p.note, "
+        "p.supersedes_id, j.slug FROM plan p JOIN project j ON j.id = p.project_id "
+        "WHERE p.id = %s",
+        (plan_id,),
+    ).fetchone()
+    digest, ceiling, funding, requester, note, supersedes_id, project = plan
+    lots = _plan_lots(conn, plan_id)
+    total = sum(x["allocation_usd"] for x in lots)
+    orders = {x["order_id"] for x in lots}
+    head = [
+        f"{len(lots)} lots in {len(orders)} orders · project {project}",
+        f"Ceiling {_money(ceiling)} · allocations {_money(total)}",
+    ]
+    if funding:
+        head.append(f"Funding: {funding}")
+    holds = sum(1 for x in lots if x["hold_after"])
+    if holds:
+        head.append(f"Stops for a look after {holds} lot(s) seal")
+    prefix, suffix = shared_name([x["order"] for x in lots])
+    if prefix or suffix:
+        head.append(f"All named: {prefix}…{suffix}")
+    shown, rest = lots[:CARD_LOT_LINES], lots[CARD_LOT_LINES:]
+    listing = [_lot_line(x, prefix, suffix) for x in shown]
+    if rest:
+        listing.append(f"... and {len(rest)} more, listed in the thread")
+    sections = [
+        {"provenance": "computed", "title": "Plan", "text": "\n".join(head)},
+        {"provenance": "computed", "title": "Lots", "text": "\n".join(listing)},
+    ]
+    if supersedes_id:
+        old_ceiling = conn.execute(
+            "SELECT ceiling_usd FROM plan WHERE id = %s", (supersedes_id,)
+        ).fetchone()[0]
+        diff = plan_diff(_plan_lots(conn, supersedes_id), lots, old_ceiling, ceiling)
+        sections.insert(1, {"provenance": "computed", "title": f"Changes since plan {supersedes_id}",
+                            "text": "\n".join(diff[:15])})  # fmt: skip
+    history = _history(conn, plan_id, [x["lot_id"] for x in lots])
+    if history:
+        sections.append({"provenance": "computed", "title": "Earlier decisions",
+                         "text": "\n".join(history)})  # fmt: skip
+    sections.append({"provenance": "computed", "title": "If ignored",
+                     "text": "Nothing runs. Unanswered means no."})  # fmt: skip
+
+    why = []
+    protocols = {(x["protocol"], x["label"], x["registered_at"]) for x in lots}
+    if all(registered for _, _, registered in protocols):
+        why.append({"provenance": "ratified", "text": "; ".join(
+            f"protocol {slug} ({label}), registered {registered:%Y-%m-%d}"
+            for slug, label, registered in sorted(protocols))})  # fmt: skip
+    if note:
+        why.append({"provenance": "fresh", "text": note})
+    if not why:
+        raise NotAllowed(
+            "Every ask carries a why. These lots are not under a registered protocol, so "
+            "create the plan with a note saying what this is for."
+        )
+    title = f"Plan {plan_id}: {len(lots)} lots, up to {_money(ceiling)}"
+    if supersedes_id:
+        title += f" (replaces plan {supersedes_id})"
+    ask = {
+        "request_id": request_id,
+        "content_hash": digest,
+        "title": title[:100],
+        "requester": _requester_lines(requester),
+        "sections": sections,
+        "why": why,
+        "buttons": [{**APPROVE, "label": f"Approve up to {_money(ceiling)}"}, DENY],
+        "expires_at": expires_at.isoformat(),
+    }
+    overflow = [{"provenance": "computed", "title": "Remaining lots",
+                 "text": "\n".join(_lot_line(x, prefix, suffix) for x in rest[i:i + 15])}
+                for i in range(0, len(rest), 15)]  # fmt: skip
+    numbers = {"ceiling_usd": str(ceiling), "allocations_usd": str(total), "lots": len(lots),
+               "orders": len(orders)}  # fmt: skip
+    return ask, overflow, numbers
+
+
+# ---- asking --------------------------------------------------------------------------------
+
+
+def _mark_superseded(conn: psycopg.Connection, bot: Bot, old_plan: int, by: str) -> None:
+    """The old plan and its live requests stop counting; their cards say so."""
+    rows = conn.execute(
+        "UPDATE approval_request SET status = 'superseded', superseded_by = %s "
+        "WHERE plan_id = %s AND status IN ('pending', 'approved') "
+        "RETURNING id, content_hash, channel_id, message_id",
+        (by, old_plan),
+    ).fetchall()
+    conn.execute(
+        "UPDATE plan SET status = 'superseded' WHERE id = %s AND status NOT IN "
+        "('denied', 'cancelled', 'expired')",
+        (old_plan,),
+    )
+    conn.commit()
+    for request_id, digest, channel_id, message_id in rows:
+        if message_id:
+            _set_card(bot, message_id, channel_id, request_id, digest, "superseded",
+                      "neutral", f"Replaced by request {by}.")  # fmt: skip
+
+
+def _set_card(bot: Bot, message_id, channel_id, request_id, digest, status, tone, detail=None):
+    """Update a card's footer. Best effort: the database is the record, the card displays it."""
+    try:
+        bot.put_status(message_id, {
+            "channel_id": channel_id, "request_id": request_id, "content_hash": digest,
+            "status": status, "tone": tone, "detail": detail, "buttons": [],
+        })  # fmt: skip
+    except BotError:
+        pass
+
+
+def request_approval(
+    conn: psycopg.Connection,
+    bot: Bot,
+    plan_id: int,
+    *,
+    trigger: str = "job_start",
+    expires_in: timedelta = DEFAULT_EXPIRY,
+    now: datetime | None = None,
+) -> str:
+    """Post the plan's card and record the pending request. Returns the request id."""
+    row = conn.execute(
+        "SELECT project_id, status, supersedes_id, requester FROM plan WHERE id = %s", (plan_id,)
+    ).fetchone()
+    if row is None:
+        raise NotAllowed(f"There is no plan {plan_id}.")
+    project_id, status, supersedes_id, requester = row
+    if status != "draft":
+        raise NotAllowed(
+            f"Plan {plan_id} is {status}, not a draft. A plan is asked about once; to change "
+            "what is approved, create a new plan that supersedes it."
+        )
+    request_id = f"p{plan_id}-{uuid.uuid4().hex[:12]}"
+    expires_at = (now or datetime.now(UTC)) + expires_in
+    ask, overflow, numbers = build_plan_card(conn, plan_id, request_id, expires_at)
+    conn.execute(
+        "INSERT INTO approval_request (id, project_id, kind, trigger, plan_id, content_hash, "
+        "numbers, rendered, requester, expires_at) "
+        "VALUES (%s, %s, 'plan', %s, %s, %s, %s, %s, %s, %s)",
+        (request_id, project_id, trigger, plan_id, ask["content_hash"], json.dumps(numbers),
+         json.dumps(ask), json.dumps(requester), expires_at),
+    )  # fmt: skip
+    conn.execute("UPDATE plan SET status = 'pending' WHERE id = %s", (plan_id,))
+    conn.commit()
+    _post(conn, bot, request_id, ask, overflow, undo_plan=plan_id)
+    if supersedes_id:
+        _mark_superseded(conn, bot, supersedes_id, request_id)
+    return request_id
+
+
+def _post(conn, bot: Bot, request_id: str, ask: dict, overflow: list[dict],
+          undo_plan: int | None = None) -> None:  # fmt: skip
+    try:
+        posted = bot.post_ask(ask)
+    except BotError as error:
+        # Nobody saw a card, so nobody can answer it. Leave no pending request behind.
+        conn.execute(
+            "UPDATE approval_request SET status = 'cancelled', note = %s WHERE id = %s",
+            (f"not posted: {error}", request_id),
+        )
+        if undo_plan is not None:
+            conn.execute("UPDATE plan SET status = 'draft' WHERE id = %s", (undo_plan,))
+        conn.commit()
+        raise
+    conn.execute(
+        "UPDATE approval_request SET channel_id = %s, message_id = %s, thread_id = %s "
+        "WHERE id = %s",
+        (posted["channel_id"], posted["message_id"], posted.get("thread_id"), request_id),
+    )
+    conn.commit()
+    if overflow:
+        try:
+            thread = bot.post_thread(posted["message_id"], posted["channel_id"], overflow)
+            conn.execute("UPDATE approval_request SET thread_id = %s WHERE id = %s",
+                         (thread.get("thread_id"), request_id))  # fmt: skip
+            conn.commit()
+        except BotError:
+            pass
+
+
+def request_registration(
+    conn: psycopg.Connection,
+    bot: Bot,
+    protocol_id: int,
+    label: str,
+    *,
+    requester: dict | None = None,
+    note: str | None = None,
+    expires_in: timedelta = DEFAULT_EXPIRY,
+    now: datetime | None = None,
+) -> str:
+    """Ask to register a protocol under a label (scratch, pilot or main)."""
+    if label not in ("scratch", "pilot", "main"):
+        raise NotAllowed("A protocol is registered as scratch, pilot or main.")
+    row = conn.execute(
+        "SELECT p.project_id, p.slug, p.label, p.spec, p.registered_at, j.slug FROM protocol p "
+        "JOIN project j ON j.id = p.project_id WHERE p.id = %s",
+        (protocol_id,),
+    ).fetchone()
+    if row is None:
+        raise NotAllowed(f"There is no protocol {protocol_id}.")
+    project_id, slug, current, spec, registered_at, project = row
+    if registered_at is not None:
+        raise NotAllowed(
+            f"Protocol {slug} was registered on {registered_at:%Y-%m-%d} as {current}. A "
+            "registered protocol does not change; propose an amended protocol instead."
+        )
+    if conn.execute(
+        "SELECT 1 FROM approval_request WHERE protocol_id = %s AND status = 'pending'",
+        (protocol_id,),
+    ).fetchone():
+        raise NotAllowed(f"Protocol {slug} already has a registration request waiting.")
+    digest = hashlib.sha256(
+        json.dumps({"slug": slug, "label": label, "spec": spec}, sort_keys=True).encode()
+    ).hexdigest()
+    request_id = f"r{protocol_id}-{uuid.uuid4().hex[:12]}"
+    expires_at = (now or datetime.now(UTC)) + expires_in
+    summary = [f"Protocol {slug} · project {project}", f"Register as: {label}",
+               f"Hash {digest[:HASH_PREFIX]} (match this to the one in your conversation)"]  # fmt: skip
+    clauses = (spec or {}).get("recovery") or []
+    summary.append(f"Recovery clauses: {len(clauses)}" if clauses else
+                   "Recovery clauses: none (no patches, no resampling; asks on everything)")  # fmt: skip
+    sections = [
+        {"provenance": "computed", "title": "Registration", "text": "\n".join(summary)},
+        {"provenance": "computed", "title": "If ignored",
+         "text": "The protocol stays unregistered. Unanswered means no."},
+    ]
+    if spec:
+        sections.insert(1, {"provenance": "fresh", "title": "Protocol as drafted",
+                            "text": json.dumps(spec, indent=1, sort_keys=True)[:3000]})  # fmt: skip
+    ask = {
+        "request_id": request_id, "content_hash": digest,
+        "title": f"Register protocol {slug} as {label}"[:100],
+        "requester": _requester_lines(requester or {}), "sections": sections,
+        "why": [{"provenance": "fresh", "text": note or f"Registration of {slug} was requested."}],
+        "buttons": [{**APPROVE, "label": f"Register as {label}"}, DENY],
+        "expires_at": expires_at.isoformat(),
+    }  # fmt: skip
+    conn.execute(
+        "INSERT INTO approval_request (id, project_id, kind, trigger, protocol_id, content_hash, "
+        "numbers, rendered, requester, expires_at) "
+        "VALUES (%s, %s, 'registration', 'protocol_registration', %s, %s, %s, %s, %s, %s)",
+        (request_id, project_id, protocol_id, digest, json.dumps({"label": label}),
+         json.dumps(ask), json.dumps(requester or {}), expires_at),
+    )  # fmt: skip
+    conn.execute("UPDATE protocol SET proposed_label = %s, content_hash = %s WHERE id = %s",
+                 (label, digest, protocol_id))  # fmt: skip
+    conn.commit()
+    _post(conn, bot, request_id, ask, [])
+    return request_id
+
+
+# ---- taps ----------------------------------------------------------------------------------
+
+
+def _outcome(status: str, tone: str, detail: str | None = None, buttons: list | None = None):
+    return {"status": status[:60], "tone": tone, "detail": detail and detail[:300],
+            "buttons": buttons}  # fmt: skip
+
+
+def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None) -> dict:
+    """Apply a tap forwarded by the bot and say what the card should now show.
+
+    This is the only place a request becomes approved.
+    """
+    now = now or datetime.now(UTC)
+    request_id, action = tap["request_id"], tap["action"]
+
+    def done(result: str, outcome: dict) -> dict:
+        conn.execute(
+            "INSERT INTO approval_tap (request_id, hash_prefix, action, user_id, user_name, "
+            "tapped_at, result) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (request_id, tap["hash_prefix"], action, tap["user_id"], tap.get("user_name"),
+             tap["tapped_at"], result),
+        )  # fmt: skip
+        conn.commit()
+        return outcome
+
+    row = conn.execute(
+        "SELECT kind, status, content_hash, plan_id, protocol_id, expires_at, numbers, "
+        "approver_name, decided_at FROM approval_request WHERE id = %s FOR UPDATE",
+        (request_id,),
+    ).fetchone()
+    if row is None:
+        return done("unknown", _outcome("unknown request", "warn",
+                                        "belt has no record of this request.", []))  # fmt: skip
+    kind, status, digest, plan_id, protocol_id, expires_at, numbers, approver_name, _ = row
+    if not digest.startswith(tap["hash_prefix"]):
+        return done("stale", _outcome("stale card", "warn",
+                                      "This card shows older content. Nothing was changed.", []))  # fmt: skip
+
+    if status == "pending" and expires_at is not None and expires_at <= now:
+        _decide(conn, request_id, "expired", None, None, now)
+        _set_target(conn, kind, plan_id, protocol_id, "expired", numbers)
+        return done("applied", _outcome("expired", "neutral",
+                                        "Not answered in time. Unanswered means no.", []))  # fmt: skip
+
+    if action in ("approve", "deny"):
+        if status != "pending":
+            # A second tap, or a tap after the fact: show what already happened.
+            who = f" by {approver_name}" if approver_name else ""
+            return done("repeat", _outcome(status, _tone(status), f"Already {status}{who}.",
+                                           _standing(conn, kind, plan_id)))  # fmt: skip
+        new = "approved" if action == "approve" else "denied"
+        _decide(conn, request_id, new, tap["user_id"], tap.get("user_name"), now,
+                amount=numbers.get("ceiling_usd") if new == "approved" else None)  # fmt: skip
+        _set_target(conn, kind, plan_id, protocol_id, new, numbers)
+        detail = None
+        if new == "approved" and kind == "plan":
+            detail = f"Up to ${Decimal(numbers['ceiling_usd']):,.2f}."
+        return done("applied", _outcome(new, _tone(new), detail, _standing(conn, kind, plan_id)))
+
+    if action in ("pause_all", "resume") and kind == "plan" and status == "approved":
+        current = conn.execute("SELECT status FROM plan WHERE id = %s", (plan_id,)).fetchone()[0]
+        want = "paused" if action == "pause_all" else "approved"
+        if current in ("approved", "paused"):
+            conn.execute("UPDATE plan SET status = %s WHERE id = %s", (want, plan_id))
+            shown = "paused" if want == "paused" else "approved"
+            detail = ("No new requests are sent. Requests already in flight finish."
+                      if want == "paused" else "Runs may start again.")  # fmt: skip
+            return done("applied" if current != want else "repeat",
+                        _outcome(shown, "warn" if want == "paused" else "good", detail,
+                                 _standing(conn, kind, plan_id)))  # fmt: skip
+
+    return done("not_allowed", _outcome(status, _tone(status),
+                                        f"'{action}' does nothing on a request that is {status}.",
+                                        _standing(conn, kind, plan_id)))  # fmt: skip
+
+
+def _tone(status: str) -> str:
+    return {"approved": "good", "denied": "bad", "pending": "pending"}.get(status, "neutral")
+
+
+def _standing(conn, kind: str, plan_id: int | None) -> list[dict]:
+    """Buttons that stay on a decided card: an approved plan keeps a way to stop everything."""
+    if kind != "plan":
+        return []
+    status = conn.execute("SELECT status FROM plan WHERE id = %s", (plan_id,)).fetchone()[0]
+    return {"approved": [PAUSE_ALL], "paused": [RESUME]}.get(status, [])
+
+
+def _decide(conn, request_id, status, user_id, user_name, now, amount=None) -> None:
+    conn.execute(
+        "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = %s, "
+        "approver = %s, approver_name = %s, amount_approved = %s WHERE id = %s",
+        (status, now, "discord" if user_id else "expiry", user_id, user_name, amount, request_id),
+    )
+
+
+def _set_target(conn, kind, plan_id, protocol_id, status, numbers) -> None:
+    if kind == "plan":
+        conn.execute("UPDATE plan SET status = %s WHERE id = %s", (status, plan_id))
+    elif status == "approved":
+        conn.execute(
+            "UPDATE protocol SET label = %s, registered_at = now(), proposed_label = NULL "
+            "WHERE id = %s",
+            (numbers["label"], protocol_id),
+        )
+    else:
+        conn.execute("UPDATE protocol SET proposed_label = NULL WHERE id = %s", (protocol_id,))
+
+
+# ---- everything that is not a tap ----------------------------------------------------------
+
+
+def expire_due(conn: psycopg.Connection, bot: Bot, now: datetime | None = None) -> int:
+    """Close pending requests past their expiry. Unanswered means no."""
+    now = now or datetime.now(UTC)
+    rows = conn.execute(
+        "SELECT id, kind, plan_id, protocol_id, content_hash, channel_id, message_id, numbers "
+        "FROM approval_request WHERE status = 'pending' AND expires_at <= %s",
+        (now,),
+    ).fetchall()
+    for request_id, kind, plan_id, protocol_id, digest, channel_id, message_id, numbers in rows:
+        _decide(conn, request_id, "expired", None, None, now)
+        _set_target(conn, kind, plan_id, protocol_id, "expired", numbers)
+        conn.commit()
+        if message_id:
+            _set_card(bot, message_id, channel_id, request_id, digest, "expired", "neutral",
+                      "Not answered in time. Unanswered means no.")  # fmt: skip
+    return len(rows)
+
+
+def cancel_plan(conn: psycopg.Connection, bot: Bot, plan_id: int, reason: str,
+                requester: dict | None = None) -> None:  # fmt: skip
+    """Stop a plan. Agents may do this, and every cancel is posted where approvals are."""
+    row = conn.execute(
+        "SELECT status, content_hash FROM plan WHERE id = %s", (plan_id,)
+    ).fetchone()
+    if row is None:
+        raise NotAllowed(f"There is no plan {plan_id}.")
+    if row[0] in ("cancelled", "denied", "expired", "superseded"):
+        raise NotAllowed(f"Plan {plan_id} is already {row[0]}.")
+    requests = conn.execute(
+        "UPDATE approval_request SET status = 'cancelled', note = %s WHERE plan_id = %s "
+        "AND status IN ('pending', 'approved') RETURNING id, content_hash, channel_id, message_id",
+        (reason, plan_id),
+    ).fetchall()
+    conn.execute("UPDATE plan SET status = 'cancelled' WHERE id = %s", (plan_id,))
+    conn.commit()
+    for request_id, digest, channel_id, message_id in requests:
+        if message_id:
+            _set_card(bot, message_id, channel_id, request_id, digest, "cancelled", "neutral",
+                      "Cancelled; see the notice below.")  # fmt: skip
+    try:
+        bot.post_notice({
+            "request_id": f"c{plan_id}-{uuid.uuid4().hex[:12]}", "content_hash": row[1],
+            "title": f"Plan {plan_id} cancelled", "status": "cancelled", "tone": "neutral",
+            "requester": _requester_lines(requester or {}),
+            "sections": [{"provenance": "computed", "title": "Effect",
+                          "text": "No further requests are sent under this plan."}],
+            "why": [{"provenance": "fresh", "text": reason}],
+        })  # fmt: skip
+    except BotError:
+        pass
+
+
+def lot_spend(conn: psycopg.Connection, lot_id: int, plan_id: int) -> Decimal:
+    """What runs of this lot have cost under this plan."""
+    value = conn.execute(
+        "SELECT COALESCE(sum(x.cost_usd), 0) FROM run r JOIN response x ON x.run_id = r.id "
+        "WHERE r.lot_id = %s AND r.plan_id = %s",
+        (lot_id, plan_id),
+    ).fetchone()[0]
+    return Decimal(str(value))
+
+
+def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[bool, str]:
+    """May a run of this lot send requests now? The reason is written for an agent."""
+    rows = conn.execute(
+        "SELECT p.id, p.status, pl.allocation_usd, p.ceiling_usd FROM plan_lot pl "
+        "JOIN plan p ON p.id = pl.plan_id WHERE pl.lot_id = %s ORDER BY p.id DESC",
+        (lot_id,),
+    ).fetchall()
+    if not rows:
+        return False, (f"Lot {lot_id} is not in any plan. Create a plan that lists it and "
+                       "request approval.")  # fmt: skip
+    live = [r for r in rows if r[1] in ("approved", "paused")]
+    if not live:
+        states = ", ".join(f"plan {r[0]} is {r[1]}" for r in rows[:3])
+        return False, (f"No approved plan covers lot {lot_id} ({states}). Only a person can "
+                       "approve a plan; the request is waiting or was refused.")  # fmt: skip
+    plan_id, status, allocation, ceiling = live[0]
+    if status == "paused":
+        return False, f"Plan {plan_id} is paused. It resumes when its Resume button is tapped."
+    spent = lot_spend(conn, lot_id, plan_id)
+    if spent + Decimal(str(next_cost_usd)) > allocation:
+        return False, (
+            f"Lot {lot_id} has spent {_money(spent)} of its {_money(allocation)} allocation in "
+            f"plan {plan_id}; the next step would pass it. This needs a budget checkpoint: "
+            "create a superseding plan with a larger allocation and request approval."
+        )
+    plan_spent = conn.execute(
+        "SELECT COALESCE(sum(x.cost_usd), 0) FROM run r JOIN response x ON x.run_id = r.id "
+        "WHERE r.plan_id = %s",
+        (plan_id,),
+    ).fetchone()[0]
+    if Decimal(str(plan_spent)) + Decimal(str(next_cost_usd)) > ceiling:
+        return False, f"Plan {plan_id} has reached its ceiling of {_money(ceiling)}."
+    return True, f"Covered by plan {plan_id}."
