@@ -14,9 +14,10 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
-from belt import approvals, db
+from belt import api, approvals, db
 
 app = FastAPI(title="belt", version=version("belt"))
+app.include_router(api.router)
 
 
 @app.get("/healthz")
