@@ -11,3 +11,4 @@ run belt.importers.link_sources --project grounding-gap --external
 run belt.importers.link_sources --project grounding-gap --units-for jev_coder
 run belt.importers.link_sources --project grounding-gap --gold coding-human-ground-truth
 run belt.importers.recover --project grounding-gap --prompts "$GG/prompts"
+run belt.importers.link_traces "$GG"
