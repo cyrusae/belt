@@ -83,6 +83,7 @@ def test_nothing_may_start_until_a_tap_approves(conn, lots):  # noqa: F811
     assert [b["action"] for b in card["buttons"]] == ["approve", "deny"]
     assert card["why"] == [{"provenance": "fresh", "text": "smoke test"}]
     assert all(s["provenance"] == "computed" for s in card["sections"])
+    assert all(s.get("place", "card") == "card" for s in card["sections"])  # 4 lots fit
 
     out = approvals.handle_tap(conn, tap(request_id, digest), now=NOW)
     assert out["status"] == "approved" and out["tone"] == "good"
