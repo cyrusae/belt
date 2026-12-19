@@ -86,3 +86,17 @@ def test_a_token_scoped_to_one_project_stays_there(http, conn, lots):  # noqa: F
     assert http.post("/plans", json=new_plan(lots), headers=scoped).status_code == 403
     clients.revoke(conn, "agent")
     assert http.post("/plans", json=new_plan(lots), headers=http.write).status_code == 401
+
+
+def test_the_expiry_pass_closes_unanswered_requests(http, conn, lots, monkeypatch):  # noqa: F811
+    from belt import app as app_module
+
+    made = http.post("/plans", json=new_plan(lots), headers=http.write).json()
+    http.post(f"/plans/{made['plan_id']}/request-approval", headers=http.write)
+    monkeypatch.setattr(api, "get_bot", lambda: http.bot)
+    assert app_module.expire_once() == 0
+    conn.execute("UPDATE approval_request SET expires_at = now() - interval '1 minute'")
+    conn.commit()
+    assert app_module.expire_once() == 1
+    assert http.get(f"/plans/{made['plan_id']}", headers=http.read).json()["status"] == "expired"
+    assert http.bot.statuses[-1][1]["status"] == "expired"

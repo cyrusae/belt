@@ -62,7 +62,9 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 
 Agents authenticate with their own tokens, made with `uv run python -m belt.clients add <name> [--write] [--project <slug>]`. A token without `--write` can only read.
 
-Not built yet: anything that sends requests to a model, cost estimates, a job that expires unanswered requests on a schedule (`approvals.expire_due` exists; nothing calls it), grants, and recovery clauses. This has not been run against a live bot.
+The service checks once a minute for requests nobody answered in time and closes them.
+
+Not built yet: anything that sends requests to a model, cost estimates, grants, and recovery clauses. This has not been run against a live bot.
 
 Tests and lint run locally:
 

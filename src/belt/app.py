@@ -4,7 +4,10 @@ So far: health endpoints, and the endpoint the approval bot calls when a button 
 tapped. Design notes: Notion, Homelab > belt: design notes.
 """
 
+import asyncio
+import contextlib
 import hmac
+import logging
 import os
 from datetime import datetime
 from importlib.metadata import version
@@ -16,7 +19,39 @@ from pydantic import BaseModel
 
 from belt import api, approvals, db
 
-app = FastAPI(title="belt", version=version("belt"))
+log = logging.getLogger(__name__)
+EXPIRY_CHECK_S = 60.0
+
+
+def expire_once() -> int:
+    """Close requests nobody answered in time. Returns how many."""
+    with db.connect() as conn:
+        return approvals.expire_due(conn, api.get_bot())
+
+
+async def _expiry_loop() -> None:
+    while True:
+        try:
+            closed = await asyncio.to_thread(expire_once)
+            if closed:
+                log.info("expired %s unanswered approval request(s)", closed)
+        except Exception:  # keep the loop alive; the next pass tries again
+            log.exception("expiry check failed")
+        await asyncio.sleep(EXPIRY_CHECK_S)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_: FastAPI):
+    # Without a bot there is nothing to ask and so nothing to expire.
+    task = None
+    if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
+        task = asyncio.create_task(_expiry_loop())
+    yield
+    if task:
+        task.cancel()
+
+
+app = FastAPI(title="belt", version=version("belt"), lifespan=lifespan)
 app.include_router(api.router)
 
 
