@@ -30,7 +30,7 @@ def propose_sources(coding: dict[int, str], elicitation: dict[int, str]) -> dict
     for oid, slug in coding.items():
         if not slug.startswith(CODE_PREFIX):
             continue
-        stem = slug[len(CODE_PREFIX):]
+        stem = slug[len(CODE_PREFIX) :]
         fits = [s for s in stems if stem == s or stem.startswith(s + "-")]
         if fits:
             out[oid] = stems[max(fits, key=len)]
@@ -65,7 +65,9 @@ def link(conn: psycopg.Connection, project: str, log=lambda _: None) -> Counter:
     stats["coding_orders"] = len(coding)
     stats["orders_with_a_proposed_source"] = len(proposed)
 
-    conn.execute("CREATE TEMP TABLE link (lot_item_id bigint, response_id bigint)")
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS link (lot_item_id bigint, response_id bigint) ON COMMIT DELETE ROWS"
+    )
     for n, (coding_id, source_id) in enumerate(sorted(proposed.items()), 1):
         # Every ok response the source order holds, newest first, by (word, sample).
         answers = defaultdict(list)
@@ -124,7 +126,7 @@ def link_external(conn: psycopg.Connection, project: str, prefix: str = "upstrea
     project_id = conn.execute("SELECT id FROM project WHERE slug = %s", (project,)).fetchone()[0]
     answers = {}
     for slug, word, sample, response_id, props in conn.execute(
-        'SELECT o.slug, li.item_key, li.sample_index, r.id, r.extra->\'properties\' FROM "order" o '
+        "SELECT o.slug, li.item_key, li.sample_index, r.id, r.extra->'properties' FROM \"order\" o "
         "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
         "JOIN lot_item li ON li.lot_id = l.id JOIN response r ON r.request_id = li.request_id "
         "WHERE p.project_id = %s AND p.label = 'external' AND o.kind = 'elicitation'",
@@ -135,11 +137,12 @@ def link_external(conn: psycopg.Connection, project: str, prefix: str = "upstrea
         )  # fmt: skip
     found = []
     for item_id, key, prompt in conn.execute(
-        'SELECT li.id, li.source_key, q.body->\'messages\'->-1->>\'content\' FROM "order" o '
+        "SELECT li.id, li.source_key, q.body->'messages'->-1->>'content' FROM \"order\" o "
         "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
         "JOIN lot_item li ON li.lot_id = l.id JOIN request q ON q.id = li.request_id "
         "WHERE p.project_id = %s AND o.kind = 'coding' AND li.source_key IS NOT NULL "
-        "AND li.source_response_id IS NULL AND li.source_unit_id IS NULL",
+        "AND li.source_response_id IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM lot_item_unit u WHERE u.lot_item_id = li.id)",
         (project_id,),
     ):
         parts = key.split("#")[0].split("|")
@@ -154,7 +157,9 @@ def link_external(conn: psycopg.Connection, project: str, prefix: str = "upstrea
             found.append((item_id, hit[0]))
         else:
             stats["items_where_properties_did_not_match"] += 1
-    conn.execute("CREATE TEMP TABLE ext_link (lot_item_id bigint, response_id bigint)")
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS ext_link (lot_item_id bigint, response_id bigint) ON COMMIT DELETE ROWS"
+    )
     with conn.cursor().copy("COPY ext_link FROM STDIN") as copy:
         for row in found:
             copy.write_row(row)
@@ -201,7 +206,9 @@ def link_gold(conn: psycopg.Connection, project: str, item_set: str) -> Counter:
             stats["items_linked"] += 1
         else:
             stats["items_not_fully_matched"] += 1
-    conn.execute("CREATE TEMP TABLE new_ref (lot_item_id bigint, item_id bigint)")
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS new_ref (lot_item_id bigint, item_id bigint) ON COMMIT DELETE ROWS"
+    )
     with conn.cursor().copy("COPY new_ref FROM STDIN") as copy:
         for row in refs:
             copy.write_row(row)
@@ -226,7 +233,7 @@ def split_properties(response_text: str | None) -> list[str]:
     for line in (response_text or "").splitlines():
         m = PROPS_LINE.match(line)
         if m:
-            last = line[m.end():]
+            last = line[m.end() :]
     if last is None:
         return []
     return [p for p in (x.strip().strip("*_").strip() for x in last.split(",")) if p]
@@ -245,7 +252,7 @@ def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counte
 
     found: dict[str, set[int]] = defaultdict(set)
     rows = conn.execute(
-        'SELECT DISTINCT li.item_key, r.id, r.response_text, r.extra->\'properties\' FROM "order" o '
+        "SELECT DISTINCT li.item_key, r.id, r.response_text, r.extra->'properties' FROM \"order\" o "
         "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
         "JOIN lot_item li ON li.lot_id = l.id "
         "JOIN response r ON r.request_id = li.request_id AND r.status = 'ok' "
@@ -260,7 +267,8 @@ def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counte
     items = conn.execute(
         'SELECT li.id, li.item_key FROM "order" o JOIN protocol p ON p.id = o.protocol_id '
         "JOIN lot l ON l.order_id = o.id JOIN lot_item li ON li.lot_id = l.id "
-        "WHERE p.project_id = %s AND o.facets->>'condition' = %s AND li.source_unit_id IS NULL",
+        "WHERE p.project_id = %s AND o.facets->>'condition' = %s "
+        "AND NOT EXISTS (SELECT 1 FROM lot_item_unit u WHERE u.lot_item_id = li.id)",
         (project_id, condition),
     ).fetchall()
     keys: dict[str, list[int]] = defaultdict(list)
@@ -272,7 +280,7 @@ def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counte
         keys[f"{parts[-2]}\t{unit_text_key(parts[-1])}"].append(item_id)
     stats["items_examined"] = len(items)
 
-    conn.execute("CREATE TEMP TABLE new_unit (unit_key text)")
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS new_unit (unit_key text) ON COMMIT DELETE ROWS")
     with conn.cursor().copy("COPY new_unit FROM STDIN") as copy:
         for key in keys:
             copy.write_row((key,))
@@ -288,23 +296,23 @@ def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counte
             "SELECT unit_key, id FROM unit WHERE derivation_id = %s", (derivation_id,)
         ).fetchall()
     )
-    conn.execute("CREATE TEMP TABLE item_unit (lot_item_id bigint, unit_id bigint)")
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS item_unit (lot_item_id bigint, unit_id bigint) ON COMMIT DELETE ROWS"
+    )
     with conn.cursor().copy("COPY item_unit FROM STDIN") as copy:
         for key, item_ids in keys.items():
             for item_id in item_ids:
                 copy.write_row((item_id, unit_ids[key]))
+    conn.execute("INSERT INTO lot_item_unit SELECT * FROM item_unit ON CONFLICT DO NOTHING")
     conn.execute(
-        "UPDATE lot_item li SET source_unit_id = k.unit_id FROM item_unit k "
-        "WHERE k.lot_item_id = li.id"
+        "CREATE TEMP TABLE IF NOT EXISTS new_source (unit_id bigint, response_id bigint) ON COMMIT DELETE ROWS"
     )
-    conn.execute("CREATE TEMP TABLE new_source (unit_id bigint, response_id bigint)")
     with conn.cursor().copy("COPY new_source FROM STDIN") as copy:
         for key, unit_id in unit_ids.items():
             for response_id in found.get(key, ()):
                 copy.write_row((unit_id, response_id))
     stats["unit_source_links_added"] = conn.execute(
-        "INSERT INTO unit_source SELECT unit_id, response_id FROM new_source "
-        "ON CONFLICT DO NOTHING"
+        "INSERT INTO unit_source SELECT unit_id, response_id FROM new_source ON CONFLICT DO NOTHING"
     ).rowcount
     conn.commit()
     stats["units"] = len(unit_ids)
@@ -316,12 +324,21 @@ def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counte
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--project", required=True)
-    p.add_argument("--units-for", metavar="CONDITION",
-                   help="link items of this harness condition to word-property units instead")
-    p.add_argument("--gold", metavar="ITEM_SET",
-                   help="point calibration items at rows of this item set instead")
-    p.add_argument("--external", action="store_true",
-                   help="link coding items to imported external responses instead")
+    p.add_argument(
+        "--units-for",
+        metavar="CONDITION",
+        help="link items of this harness condition to word-property units instead",
+    )
+    p.add_argument(
+        "--gold",
+        metavar="ITEM_SET",
+        help="point calibration items at rows of this item set instead",
+    )
+    p.add_argument(
+        "--external",
+        action="store_true",
+        help="link coding items to imported external responses instead",
+    )
     args = p.parse_args(argv)
     with db.connect() as conn:
         db.migrate(conn)

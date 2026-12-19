@@ -57,12 +57,12 @@ class Linker:
             (self.project_id, condition, like),
         ).fetchall()
 
-    def derivation(self, slug: str, parser: str, note: str) -> int:
+    def derivation(self, slug: str, parser: str, note: str, reproducible: bool = True) -> int:
         return self.conn.execute(
-            "INSERT INTO derivation (project_id, slug, parser, parser_version, note) "
-            "VALUES (%s, %s, %s, '1', %s) ON CONFLICT (project_id, slug) DO UPDATE "
-            "SET slug = EXCLUDED.slug RETURNING id",
-            (self.project_id, slug, parser, note),
+            "INSERT INTO derivation (project_id, slug, parser, parser_version, note, "
+            "reproducible) VALUES (%s, %s, %s, '1', %s, %s) ON CONFLICT (project_id, slug) "
+            "DO UPDATE SET slug = EXCLUDED.slug RETURNING id",
+            (self.project_id, slug, parser, note, reproducible),
         ).fetchone()[0]
 
     def store_units(self, derivation_id: int, units: dict, item_units: set) -> None:
@@ -120,6 +120,7 @@ class Linker:
             "trace-sentence", "grounding_gap.thinking.split_sentences",
             "Sentences of sampled reasoning traces. Split by the original project's code; "
             "belt holds the numbering, not the splitter.",
+            reproducible=False,
         )  # fmt: skip
         units, item_units = {}, set()
         for prefix, sample in MOVES_SAMPLES.items():
