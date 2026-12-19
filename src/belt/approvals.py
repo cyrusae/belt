@@ -306,9 +306,11 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         "buttons": [{**APPROVE, "label": f"Approve up to {_money(ceiling)}"}, DENY],
         "expires_at": expires_at.isoformat(),
     }
-    overflow = [{"provenance": "computed", "title": "Remaining lots",
+    # Lots that do not fit go under the card, in the same ask: the hash covers them too.
+    overflow = [{"provenance": "computed", "title": "Remaining lots", "place": "thread",
                  "text": "\n".join(_lot_line(x, prefix, suffix) for x in rest[i:i + 15])}
                 for i in range(0, len(rest), 15)]  # fmt: skip
+    ask["sections"] += overflow
     numbers = {"ceiling_usd": str(ceiling), "allocations_usd": str(total), "lots": len(lots),
                "orders": len(orders)}  # fmt: skip
     return ask, overflow, numbers
@@ -407,14 +409,6 @@ def _post(conn, bot: Bot, request_id: str, ask: dict, overflow: list[dict],
         (posted["channel_id"], posted["message_id"], posted.get("thread_id"), request_id),
     )
     conn.commit()
-    if overflow:
-        try:
-            thread = bot.post_thread(posted["message_id"], posted["channel_id"], overflow)
-            conn.execute("UPDATE approval_request SET thread_id = %s WHERE id = %s",
-                         (thread.get("thread_id"), request_id))  # fmt: skip
-            conn.commit()
-        except BotError:
-            pass
 
 
 def request_registration(
@@ -465,8 +459,10 @@ def request_registration(
          "text": "The protocol stays unregistered. Unanswered means no."},
     ]
     if spec:
+        # The full text goes under the card. The hash above covers it.
         sections.insert(1, {"provenance": "fresh", "title": "Protocol as drafted",
-                            "text": json.dumps(spec, indent=1, sort_keys=True)[:3000]})  # fmt: skip
+                            "place": "thread",
+                            "text": json.dumps(spec, indent=1, sort_keys=True)})  # fmt: skip
     ask = {
         "request_id": request_id, "content_hash": digest,
         "title": f"Register protocol {slug} as {label}"[:100],
