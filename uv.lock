@@ -39,6 +39,7 @@ version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx2" },
     { name = "psycopg", extra = ["binary"] },
     { name = "uvicorn" },
 ]
@@ -53,6 +54,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.168" },
+    { name = "httpx2", specifier = ">=2.18.1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.10" },
     { name = "uvicorn", specifier = ">=0.57" },
 ]

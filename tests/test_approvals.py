@@ -1,0 +1,218 @@
+"""Approval pipeline tests with a stand-in for the bot. Need Postgres."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from belt import approvals
+from belt.bot import BotError
+from tests.test_import_harness import conn, count  # noqa: F401
+from tests.test_linkers import repo  # noqa: F401
+
+NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
+
+
+class FakeBot:
+    def __init__(self, fail=False):
+        self.asks, self.notices, self.statuses, self.threads, self.fail = [], [], [], [], fail
+
+    def post_ask(self, ask):
+        if self.fail:
+            raise BotError("down")
+        self.asks.append(ask)
+        return {"channel_id": "c1", "message_id": f"m{len(self.asks)}", "thread_id": None}
+
+    def post_notice(self, notice):
+        self.notices.append(notice)
+        return {"channel_id": "c1", "message_id": "n1"}
+
+    def put_status(self, message_id, update):
+        self.statuses.append((message_id, update))
+
+    def post_thread(self, message_id, channel_id, sections):
+        self.threads.append((message_id, sections))
+        return {"thread_id": "t1"}
+
+
+def tap(request_id, digest, action="approve", user="42"):
+    return {"caller": "belt", "request_id": request_id, "hash_prefix": digest[:12],
+            "action": action, "user_id": user, "user_name": "cyrus", "tapped_at": NOW}  # fmt: skip
+
+
+@pytest.fixture
+def lots(conn, repo):  # noqa: F811
+    return [r[0] for r in conn.execute("SELECT id FROM lot ORDER BY id")]
+
+
+def plan(conn, lots, ceiling=5, note="smoke test", **kw):  # noqa: F811
+    return approvals.create_plan(
+        conn, "study", [{"lot_id": i, "allocation_usd": 1} for i in lots], ceiling, note=note, **kw
+    )
+
+
+def asked(conn, bot, plan_id):  # noqa: F811
+    request_id = approvals.request_approval(conn, bot, plan_id, now=NOW)
+    return request_id, bot.asks[-1]["content_hash"]
+
+
+def test_plan_hash_covers_lots_allocations_and_ceiling():
+    a = [{"lot_hash": "x", "allocation_usd": 1}, {"lot_hash": "y", "allocation_usd": 2}]
+    assert approvals.plan_hash(a, 5) == approvals.plan_hash(list(reversed(a)), "5.0")
+    assert approvals.plan_hash(a, 5) != approvals.plan_hash(a, 6)
+    b = [{"lot_hash": "x", "allocation_usd": 1}, {"lot_hash": "y", "allocation_usd": 3}]
+    assert approvals.plan_hash(a, 5) != approvals.plan_hash(b, 5)
+
+
+def test_create_plan_refuses_what_cannot_be_approved(conn, lots):  # noqa: F811
+    with pytest.raises(approvals.NotAllowed, match="more than the plan's ceiling"):
+        plan(conn, lots, ceiling=1)
+    with pytest.raises(approvals.NotAllowed, match="not in project"):
+        approvals.create_plan(conn, "study", [{"lot_id": 10**9, "allocation_usd": 1}], 5)
+    assert plan(conn, lots) == plan(conn, lots)  # the same content is the same plan
+
+
+def test_nothing_may_start_until_a_tap_approves(conn, lots):  # noqa: F811
+    bot = FakeBot()
+    assert "not in any plan" in approvals.may_start(conn, lots[0])[1]
+    plan_id = plan(conn, lots)
+    request_id, digest = asked(conn, bot, plan_id)
+    ok, why = approvals.may_start(conn, lots[0])
+    assert not ok and "Only a person can approve" in why
+
+    card = bot.asks[0]
+    assert [b["action"] for b in card["buttons"]] == ["approve", "deny"]
+    assert card["why"] == [{"provenance": "fresh", "text": "smoke test"}]
+    assert all(s["provenance"] == "computed" for s in card["sections"])
+
+    out = approvals.handle_tap(conn, tap(request_id, digest), now=NOW)
+    assert out["status"] == "approved" and out["tone"] == "good"
+    assert [b["action"] for b in out["buttons"]] == ["pause_all"]
+    assert approvals.may_start(conn, lots[0])[0]
+    row = conn.execute(
+        "SELECT status, approver, decided_via, amount_approved FROM approval_request"
+    ).fetchone()
+    assert row[:3] == ("approved", "42", "discord") and row[3] == 5
+
+
+def test_stale_and_repeat_taps_change_nothing(conn, lots):  # noqa: F811
+    bot = FakeBot()
+    request_id, digest = asked(conn, bot, plan(conn, lots))
+    assert approvals.handle_tap(conn, tap(request_id, "0" * 64), now=NOW)["status"] == "stale card"
+    assert count(conn, "SELECT count(*) FROM approval_request WHERE status = 'pending'") == 1
+    assert approvals.handle_tap(conn, tap(request_id, digest, "deny"), now=NOW)["status"] == "denied"
+    again = approvals.handle_tap(conn, tap(request_id, digest, "approve"), now=NOW)
+    assert again["status"] == "denied" and "Already denied" in again["detail"]
+    assert not approvals.may_start(conn, lots[0])[0]
+    assert approvals.handle_tap(conn, tap("nope", digest), now=NOW)["status"] == "unknown request"
+    results = [r[0] for r in conn.execute("SELECT result FROM approval_tap ORDER BY id")]
+    assert results == ["stale", "applied", "repeat", "unknown"]
+
+
+def test_unanswered_means_no(conn, lots):  # noqa: F811
+    bot = FakeBot()
+    request_id, digest = asked(conn, bot, plan(conn, lots))
+    late = NOW + timedelta(days=2)
+    assert approvals.handle_tap(conn, tap(request_id, digest), now=late)["status"] == "expired"
+    assert not approvals.may_start(conn, lots[0])[0]
+
+    asked(conn, bot, plan(conn, lots, ceiling=6))
+    assert approvals.expire_due(conn, bot, now=late) == 1
+    assert bot.statuses[-1][1]["status"] == "expired"
+
+
+def test_pause_all_and_resume(conn, lots):  # noqa: F811
+    bot = FakeBot()
+    request_id, digest = asked(conn, bot, plan(conn, lots))
+    approvals.handle_tap(conn, tap(request_id, digest), now=NOW)
+    out = approvals.handle_tap(conn, tap(request_id, digest, "pause_all"), now=NOW)
+    assert out["status"] == "paused" and [b["action"] for b in out["buttons"]] == ["resume"]
+    assert "paused" in approvals.may_start(conn, lots[0])[1]
+    approvals.handle_tap(conn, tap(request_id, digest, "resume"), now=NOW)
+    assert approvals.may_start(conn, lots[0])[0]
+
+
+def test_an_edit_is_a_superseding_plan_with_a_diff(conn, lots):  # noqa: F811
+    bot = FakeBot()
+    first = plan(conn, lots)
+    request_id, digest = asked(conn, bot, first)
+    approvals.handle_tap(conn, tap(request_id, digest), now=NOW)
+
+    second = plan(conn, lots[:-1], ceiling=8, supersedes=first)
+    new_request, new_digest = asked(conn, bot, second)
+    titles = [s["title"] for s in bot.asks[-1]["sections"]]
+    assert f"Changes since plan {first}" in titles and "Earlier decisions" in titles
+    changes = next(s["text"] for s in bot.asks[-1]["sections"] if s["title"].startswith("Changes"))
+    assert "ceiling $5.00 -> $8.00" in changes and "removed:" in changes
+    # The old approval no longer counts, and its card says so.
+    assert conn.execute("SELECT status, superseded_by FROM approval_request WHERE id = %s",
+                        (request_id,)).fetchone() == ("superseded", new_request)  # fmt: skip
+    assert bot.statuses[-1][1]["status"] == "superseded"
+    assert not approvals.may_start(conn, lots[0])[0]
+    assert approvals.handle_tap(conn, tap(request_id, digest), now=NOW)["status"] == "superseded"
+    approvals.handle_tap(conn, tap(new_request, new_digest), now=NOW)
+    assert approvals.may_start(conn, lots[0])[0]
+    assert not approvals.may_start(conn, lots[-1])[0]  # dropped from the new plan
+
+
+def test_allocation_is_a_limit_inside_the_ceiling(conn, lots):  # noqa: F811
+    bot = FakeBot()
+    plan_id = plan(conn, lots)
+    request_id, digest = asked(conn, bot, plan_id)
+    approvals.handle_tap(conn, tap(request_id, digest), now=NOW)
+    assert approvals.may_start(conn, lots[0], next_cost_usd=0.5)[0]
+    ok, why = approvals.may_start(conn, lots[0], next_cost_usd=1.5)
+    assert not ok and "budget checkpoint" in why
+
+
+def test_an_unposted_request_does_not_linger(conn, lots):  # noqa: F811
+    plan_id = plan(conn, lots)
+    with pytest.raises(BotError):
+        approvals.request_approval(conn, FakeBot(fail=True), plan_id, now=NOW)
+    assert conn.execute("SELECT status FROM plan WHERE id = %s", (plan_id,)).fetchone()[0] == "draft"
+    assert count(conn, "SELECT count(*) FROM approval_request WHERE status = 'pending'") == 0
+
+
+def test_a_plan_with_no_why_is_refused(conn, lots):  # noqa: F811
+    with pytest.raises(approvals.NotAllowed, match="Every ask carries a why"):
+        approvals.request_approval(conn, FakeBot(), plan(conn, lots, note=None), now=NOW)
+
+
+def test_cancel_is_loud(conn, lots):  # noqa: F811
+    bot = FakeBot()
+    plan_id = plan(conn, lots)
+    request_id, digest = asked(conn, bot, plan_id)
+    approvals.handle_tap(conn, tap(request_id, digest), now=NOW)
+    approvals.cancel_plan(conn, bot, plan_id, "wrong prompt file", {"agent": "claude"})
+    assert bot.notices[0]["title"] == f"Plan {plan_id} cancelled"
+    assert bot.notices[0]["why"][0]["text"] == "wrong prompt file"
+    assert not approvals.may_start(conn, lots[0])[0]
+
+
+def test_registration_needs_a_tap(conn, lots):  # noqa: F811
+    bot = FakeBot()
+    protocol_id = conn.execute(
+        "INSERT INTO protocol (project_id, slug, label, spec) SELECT id, 'pilot-1', 'imported', "
+        "'{\"recovery\": []}' FROM project WHERE slug = 'study' RETURNING id"
+    ).fetchone()[0]
+    conn.commit()
+    request_id = approvals.request_registration(conn, bot, protocol_id, "pilot", now=NOW)
+    digest = bot.asks[0]["content_hash"]
+    assert "none (no patches" in bot.asks[0]["sections"][0]["text"]
+    assert conn.execute("SELECT registered_at FROM protocol WHERE id = %s",
+                        (protocol_id,)).fetchone()[0] is None  # fmt: skip
+    with pytest.raises(approvals.NotAllowed, match="already has a registration request"):
+        approvals.request_registration(conn, bot, protocol_id, "main", now=NOW)
+    assert approvals.handle_tap(conn, tap(request_id, digest), now=NOW)["buttons"] == []
+    label, registered = conn.execute(
+        "SELECT label, registered_at FROM protocol WHERE id = %s", (protocol_id,)
+    ).fetchone()
+    assert label == "pilot" and registered is not None
+    with pytest.raises(approvals.NotAllowed, match="does not change"):
+        approvals.request_registration(conn, bot, protocol_id, "main", now=NOW)
+
+
+def test_shared_name_keeps_only_what_tells_lots_apart():
+    names = ["exp1-gen-opus-low-gpv-ftm", "exp1-gen-haiku-max-gpv-ftm"]
+    assert approvals.shared_name(names) == ("exp1-gen-", "-gpv-ftm")
+    assert approvals.shared_name(["alpha", "beta"]) == ("", "")
+    assert approvals.shared_name(["only-one"]) == ("", "")
