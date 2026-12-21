@@ -46,8 +46,8 @@ class HttpBot:
                 if attempt == last:
                     raise BotError(f"approval bot unreachable: {error!r}") from error
                 continue
-            if response.status_code < 500 or attempt == last:
-                break
+            break  # any answer ends it: a 5xx from rtfc is not retried (it may have
+            # removed a half-posted card, and the retry is built for lost answers)
         if response.status_code >= 400:
             raise BotError(f"approval bot answered {response.status_code}: {response.text[:300]}")
         return response.json() if response.content else {}

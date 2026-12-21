@@ -161,3 +161,9 @@ def test_posting_a_card_is_retried_once_when_no_answer_comes_back():
     with pytest.raises(BotError, match="422"):
         HttpBot("http://bot", "t", transport=httpx.MockTransport(refuses)).post_ask({})
     assert len(calls) == 1  # a refusal is not retried
+
+    calls.clear()
+    broke = httpx.MockTransport(lambda r: calls.append(1) or httpx.Response(500, text="discord"))
+    with pytest.raises(BotError, match="500"):
+        HttpBot("http://bot", "t", transport=broke).post_ask({})
+    assert len(calls) == 1  # neither is an error the bot did answer with
