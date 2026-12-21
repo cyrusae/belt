@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException
@@ -80,6 +80,7 @@ class PlanLot(BaseModel):
     allocation_usd: Decimal | None = Field(default=None, ge=0)
     depends_on: list[int] = []
     hold_after: bool = False
+    mode: Literal["sync", "flex", "batch"] = "sync"
 
 
 class NewPlan(BaseModel):
@@ -191,9 +192,10 @@ def may_start(lot_id: int, conn: Conn, client: Reader, next_cost_usd: Decimal = 
 
 
 @router.get("/lots/{lot_id}/estimate")
-def estimate_lot(lot_id: int, conn: Conn, client: Reader) -> dict:
+def estimate_lot(lot_id: int, conn: Conn, client: Reader,
+                 mode: Literal["sync", "flex", "batch"] = "sync") -> dict:  # fmt: skip
     """What sending this lot could cost. Reads prices on record; spends nothing."""
     try:
-        return estimate.estimate_lot(conn, lot_id)
+        return estimate.estimate_lot(conn, lot_id, mode=mode)
     except ValueError as missing:
         raise HTTPException(404, str(missing)) from missing

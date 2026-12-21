@@ -57,6 +57,7 @@ def plan_hash(lots: list[dict], ceiling_usd) -> str:
                     "allocation_usd": f"{Decimal(x['allocation_usd']):.4f}",
                     "depends_on": sorted(x.get("depends_on", [])),
                     "hold_after": bool(x.get("hold_after", False)),
+                    "mode": x.get("mode", "sync"),
                 }
                 for x in lots
             ),
@@ -102,7 +103,10 @@ def create_plan(
     # belt's own figures for each lot. An allocation left out defaults to the worst case.
     lots = [dict(x) for x in lots]
     for x in lots:
-        x["estimate"] = estimate.estimate_lot(conn, x["lot_id"])
+        x.setdefault("mode", "sync")
+        if x["mode"] not in estimate.MODE_SHARE:
+            raise NotAllowed(f"Lot {x['lot_id']}: mode must be sync, flex or batch.")
+        x["estimate"] = estimate.estimate_lot(conn, x["lot_id"], mode=x["mode"])
         if x.get("allocation_usd") is None:
             if not x["estimate"]["priced"]:
                 route = x["estimate"]["route"]
@@ -129,6 +133,7 @@ def create_plan(
                 "allocation_usd": x["allocation_usd"],
                 "depends_on": [known[d] for d in x.get("depends_on", [])],
                 "hold_after": x.get("hold_after", False),
+                "mode": x["mode"],
             }
             for x in lots
         ],
@@ -147,9 +152,9 @@ def create_plan(
     ).fetchone()[0]  # fmt: skip
     conn.cursor().executemany(
         "INSERT INTO plan_lot (plan_id, lot_id, allocation_usd, depends_on, hold_after, "
-        "estimate) VALUES (%s, %s, %s, %s, %s, %s)",
+        "estimate, mode) VALUES (%s, %s, %s, %s, %s, %s, %s)",
         [(plan_id, x["lot_id"], x["allocation_usd"], x.get("depends_on", []),
-          x.get("hold_after", False), json.dumps(x["estimate"])) for x in lots],
+          x.get("hold_after", False), json.dumps(x["estimate"]), x["mode"]) for x in lots],
     )  # fmt: skip
     conn.commit()
     return plan_id
@@ -162,7 +167,7 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     rows = conn.execute(
         "SELECT l.id, l.content_hash, l.n_items, l.params, o.id, o.slug, o.kind, "
         "s.route_model_id, s.api_provider, s.inference_provider, pl.allocation_usd, "
-        "pl.hold_after, p.slug, p.label, p.registered_at, pl.estimate "
+        "pl.hold_after, p.slug, p.label, p.registered_at, pl.estimate, pl.mode "
         'FROM plan_lot pl JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
         "JOIN setup s ON s.id = o.setup_id JOIN protocol p ON p.id = o.protocol_id "
         "WHERE pl.plan_id = %s ORDER BY o.slug, l.id",
@@ -170,7 +175,7 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     ).fetchall()
     keys = ("lot_id", "lot_hash", "n_items", "params", "order_id", "order", "kind", "model",
             "api_provider", "inference_provider", "allocation_usd", "hold_after", "protocol",
-            "label", "registered_at", "estimate")  # fmt: skip
+            "label", "registered_at", "estimate", "mode")  # fmt: skip
     return [dict(zip(keys, row, strict=True)) for row in rows]
 
 
@@ -206,6 +211,8 @@ def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> lis
     changed = 0
     for lot_id, x in after.items():
         if lot_id in before:
+            if before[lot_id]["mode"] != x["mode"]:
+                lines.append(f"{x['order'][:40]}: sent as {before[lot_id]['mode']} -> {x['mode']}")
             if before[lot_id]["allocation_usd"] != x["allocation_usd"]:
                 lines.append(f"{x['order'][:40]}: allocation "
                              f"{_money(before[lot_id]['allocation_usd'])} -> "
@@ -270,13 +277,18 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
     priced = [e for e in estimates if e.get("priced")]
     if priced:
         worst = sum(Decimal(e["worst_usd"]) for e in priced)
-        typical = sum(Decimal(e["typical_usd"]) for e in priced)
-        line = f"belt's estimate: worst {_money(worst)}, typical {_money(typical)}"
+        expected = sum(Decimal(e.get("expected_usd") or e["typical_usd"]) for e in priced)
+        line = f"belt's estimate: worst {_money(worst)}, expected {_money(expected)}"
         if len(priced) < len(lots):
             line += f" ({len(lots) - len(priced)} lots have no price on record)"
         head.append(line)
     else:
         head.append("belt has no prices for these lots; allocations are the requester's figures")
+    modes = sorted({x["mode"] for x in lots})
+    if modes != ["sync"]:
+        counts = ", ".join(f"{sum(1 for x in lots if x['mode'] == m)} {m}" for m in modes)
+        head.append(f"Sent as: {counts} (flex and batch assumed at half price; worst case is "
+                    "full price)")  # fmt: skip
     answered = sum(e.get("already_answered", 0) for e in estimates)
     if answered:
         head.append(f"{answered} requests already answered are not sent again")
@@ -417,6 +429,15 @@ def request_approval(
     request_id = f"p{plan_id}-{uuid.uuid4().hex[:12]}"
     expires_at = (now or datetime.now(UTC)) + expires_in
     ask, overflow, numbers = build_plan_card(conn, plan_id, request_id, expires_at)
+    if supersedes_id:
+        # Post the new version under the card it replaces, when that card is known.
+        prior = conn.execute(
+            "SELECT message_id FROM approval_request WHERE plan_id = %s AND message_id IS NOT NULL "
+            "ORDER BY requested_at DESC LIMIT 1",
+            (supersedes_id,),
+        ).fetchone()
+        if prior:
+            ask["reply_to"] = prior[0]
     conn.execute(
         "INSERT INTO approval_request (id, project_id, kind, trigger, plan_id, content_hash, "
         "numbers, rendered, requester, expires_at) "
@@ -680,8 +701,10 @@ def cancel_plan(conn: psycopg.Connection, bot: Bot, plan_id: int, reason: str,
         if message_id:
             _set_card(bot, message_id, channel_id, request_id, digest, "cancelled", "neutral",
                       "Cancelled; see the notice below.")  # fmt: skip
+    under = next((m for _, _, _, m in reversed(requests) if m), None)
     try:
         bot.post_notice({
+            **({"reply_to": under} if under else {}),
             "request_id": f"c{plan_id}-{uuid.uuid4().hex[:12]}", "content_hash": row[1],
             "title": f"Plan {plan_id} cancelled", "status": "cancelled", "tone": "neutral",
             "requester": _requester_lines(requester or {}),

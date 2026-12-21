@@ -186,6 +186,7 @@ def test_cancel_is_loud(conn, lots):  # noqa: F811
     approvals.cancel_plan(conn, bot, plan_id, "wrong prompt file", {"agent": "claude"})
     assert bot.notices[0]["title"] == f"Plan {plan_id} cancelled"
     assert bot.notices[0]["why"][0]["text"] == "wrong prompt file"
+    assert bot.notices[0]["reply_to"] == "m1"  # under the plan's own card
     assert not approvals.may_start(conn, lots[0])[0]
 
 
