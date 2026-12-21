@@ -63,8 +63,14 @@ def repo(tmp_path, conn):  # noqa: F811
                # Claims to code grief, but lists properties grief's response never gave.
                chat("m1|1|grief", "exp1_code", code("grief", "tears, loss, black, storm"))],
               {"m1|1|joy": "sun: Association", "m1|1|grief": "tears: Association"})  # fmt: skip
-    write_run(root, "coder_bench_coder", "3", coder,
-              [chat("joy|0", "coder_bench", code("joy", "sun, hug"))], {"joy|0": "sun: A"})
+    write_run(
+        root,
+        "coder_bench_coder",
+        "3",
+        coder,
+        [chat("joy|0", "coder_bench", code("joy", "sun, hug"))],
+        {"joy|0": "sun: A"},
+    )
     jev = {"model": "lab/jev", "provider": "openrouter", "provider_pin": ["z"]}
     write_run(root, "jev-label-all", "4", jev,
               [{"kind": "decision", "item_id": f"000{i}|joy|{p}", "condition": "jev_coder",
@@ -127,3 +133,50 @@ def test_recover_matches_template_files_and_proposes_models(conn, repo):  # noqa
     propose_models(conn)
     assert count(conn, "SELECT count(*) FROM setup WHERE model_id IS NULL") == 0
     assert count(conn, "SELECT count(*) FROM model WHERE slug = 'subject-1'") == 1
+
+
+def test_responses_from_someone_elses_data_have_no_request(conn, repo):  # noqa: F811
+    from belt.importers.link_sources import link_external
+    from belt.importers.upstream_grounding_gap import Upstream
+
+    exp = repo / "upstream" / "property_generation_experiments"
+    data = exp / "data" / "experiment_1"
+    data.mkdir(parents=True)
+    (data / "human_norms.csv").write_text("word,SM\njoy,0.5\n")
+    (data / "coding_human_ground_truth.csv").write_text(
+        "word,property,label\njoy,sun,association\n"
+    )
+    (data / "generation_prompt.txt").write_text("p")
+    (data / "coding_prompt.txt").write_text("p")
+    (exp / "generations" / "exp1").mkdir(parents=True)
+    (exp / "generations" / "exp1" / "old-model_run_1.csv").write_text(
+        "word,response,properties\njoy,,\"['sun', 'hug', 'smile', 'laugh']\"\n"
+    )
+    (exp / "coded_generations" / "exp1" / "old-model").mkdir(parents=True)
+    (
+        exp / "coded_generations" / "exp1" / "old-model" / "old-model_coded_with_c_run_1.csv"
+    ).write_text('word,properties,codes,frequencies\njoy,"[\'sun\']","[\'association\']","[1.0]"\n')
+    stats = Upstream(conn, repo, "study").run()
+    assert stats["generation_rows"] == 1 and stats["coded_rows"] == 1
+    rows = conn.execute(
+        "SELECT r.request_id, f.path FROM response r JOIN source_file f ON f.id = r.source_file_id"
+    ).fetchall()
+    assert sorted(path.split("/")[1] for _, path in rows) == ["coded_generations", "generations"]
+    assert all(request_id is None for request_id, _ in rows)
+    assert count(conn, "SELECT count(*) FROM request WHERE hash_scheme = 'external-v1'") == 0
+    # The authors' coded row points at the generation row it codes.
+    assert (
+        count(
+            conn,
+            "SELECT count(*) FROM lot_item li JOIN response r "
+            "ON r.id = li.source_response_id WHERE r.request_id IS NULL",
+        )
+        == 1
+    )
+    # A response must come from a request or from a file, never neither.
+    import psycopg
+
+    with pytest.raises(psycopg.errors.CheckViolation):
+        conn.execute("INSERT INTO response (run_id, status) SELECT min(id), 'ok' FROM run")
+    conn.rollback()
+    link_external(conn, "study")  # runs cleanly over request-less responses
