@@ -25,7 +25,9 @@ import psycopg
 from belt.bot import Bot, BotError
 
 HASH_PREFIX = 12  # characters of the hash that travel in a button (rtfc's contract)
-CARD_LOT_LINES = 12  # lots listed on the card itself; the rest go in the thread
+CARD_LOT_LINES = 12  # up to this many lots are listed on the card; more, and the card
+# carries a summary while every lot goes in the thread, so the list is never split
+CARD_MODEL_LINES = 10
 DEFAULT_EXPIRY = timedelta(hours=24)
 
 APPROVE = {"action": "approve", "label": "Approve", "style": "success"}
@@ -258,10 +260,21 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
     prefix, suffix = shared_name([x["order"] for x in lots])
     if prefix or suffix:
         head.append(f"All named: {prefix}…{suffix}")
-    shown, rest = lots[:CARD_LOT_LINES], lots[CARD_LOT_LINES:]
-    listing = [_lot_line(x, prefix, suffix) for x in shown]
-    if rest:
-        listing.append(f"... and {len(rest)} more, listed in the thread")
+    in_thread = lots if len(lots) > CARD_LOT_LINES else []
+    if in_thread:
+        by_model: dict[str, list] = {}
+        for x in lots:
+            by_model.setdefault(x["model"], []).append(x["allocation_usd"])
+        ranked = sorted(by_model.items(), key=lambda kv: (-sum(kv[1]), kv[0]))
+        listing = [f"{len(lots)} lots across {len(by_model)} models; each is listed in the thread"]
+        listing += [f"{model}: {len(v)} lot{'s' if len(v) > 1 else ''}, {_money(sum(v))}"
+                    for model, v in ranked[:CARD_MODEL_LINES]]  # fmt: skip
+        if len(ranked) > CARD_MODEL_LINES:
+            more = ranked[CARD_MODEL_LINES:]
+            listing.append(f"... and {len(more)} more models, "
+                           f"{_money(sum(sum(v) for _, v in more))}")  # fmt: skip
+    else:
+        listing = [_lot_line(x, prefix, suffix) for x in lots]
     sections = [
         {"provenance": "computed", "title": "Plan", "text": "\n".join(head)},
         {"provenance": "computed", "title": "Lots", "text": "\n".join(listing)},
@@ -306,10 +319,12 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         "buttons": [{**APPROVE, "label": f"Approve up to {_money(ceiling)}"}, DENY],
         "expires_at": expires_at.isoformat(),
     }
-    # Lots that do not fit go under the card, in the same ask: the hash covers them too.
-    overflow = [{"provenance": "computed", "title": "Remaining lots", "place": "thread",
-                 "text": "\n".join(_lot_line(x, prefix, suffix) for x in rest[i:i + 15])}
-                for i in range(0, len(rest), 15)]  # fmt: skip
+    # Past the tipping point every lot goes under the card, in the same ask: the hash
+    # covers them too.
+    overflow = [{"provenance": "computed", "title": f"Lots {i + 1}-{min(i + 15, len(in_thread))}",
+                 "place": "thread",
+                 "text": "\n".join(_lot_line(x, prefix, suffix) for x in in_thread[i:i + 15])}
+                for i in range(0, len(in_thread), 15)]  # fmt: skip
     ask["sections"] += overflow
     numbers = {"ceiling_usd": str(ceiling), "allocations_usd": str(total), "lots": len(lots),
                "orders": len(orders)}  # fmt: skip
