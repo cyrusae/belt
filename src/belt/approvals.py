@@ -192,12 +192,27 @@ def shared_name(names: list[str]) -> tuple[str, str]:
     return (prefix if len(prefix) >= 4 else ""), (suffix if len(suffix) >= 4 else "")
 
 
-def _lot_line(x: dict, prefix: str = "", suffix: str = "") -> str:
-    route = x["api_provider"] + (f">{x['inference_provider']}" if x["inference_provider"] else "")
-    hold = "  [hold after]" if x["hold_after"] else ""
+def _fact(value, label: str | None = None, role: str = "plain", note: str | None = None) -> dict:
+    """One labelled value in rtfc's `facts` shape. belt sends no markup; rtfc formats."""
+    out = {"value": str(value)[:80], "role": role}
+    if label:
+        out["label"] = label[:30]
+    if note:
+        out["note"] = note[:120]
+    return out
+
+
+def _lot_row(x: dict, prefix: str = "", suffix: str = "") -> dict:
+    """A lot as one row: its distinguishing name, then model, route, size and money."""
+    route = x["api_provider"] + (f" > {x['inference_provider']}" if x["inference_provider"] else "")
     name = x["order"][len(prefix):len(x["order"]) - len(suffix)] or x["order"]
-    return (f"{name[:46]}\n  {x['model']} via {route} · {x['n_items']} items · "
-            f"{_money(x['allocation_usd'])}{hold}")  # fmt: skip
+    facts = [_fact(x["model"], role="id"), _fact(route, "via"),
+             _fact(f"{x['n_items']:,} items"), _fact(_money(x["allocation_usd"]), role="money")]  # fmt: skip
+    if x["mode"] != "sync":
+        facts.append(_fact(x["mode"]))
+    if x["hold_after"]:
+        facts.append(_fact("hold after"))
+    return {"title": name[:80], "facts": facts}
 
 
 def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> list[str]:
@@ -257,8 +272,10 @@ def _requester_lines(requester: dict) -> list[dict]:
 
 
 def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
-                    expires_at: datetime) -> tuple[dict, list[dict], dict]:  # fmt: skip
-    """The ask for a plan, sections that overflow into the thread, and the numbers shown."""
+                    expires_at: datetime, summarise: bool = False) -> tuple[dict, list[dict], dict]:  # fmt: skip
+    """The ask for a plan, sections that overflow into the thread, and the numbers shown.
+
+    `summarise` puts every lot in the thread even when there are few of them."""
     plan = conn.execute(
         "SELECT p.content_hash, p.ceiling_usd, p.funding_source, p.requester, p.note, "
         "p.supersedes_id, j.slug FROM plan p JOIN project j ON j.id = p.project_id "
@@ -270,54 +287,58 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
     total = sum(x["allocation_usd"] for x in lots)
     orders = {x["order_id"] for x in lots}
     head = [
-        f"{len(lots)} lots in {len(orders)} orders · project {project}",
-        f"Ceiling {_money(ceiling)} · allocations {_money(total)}",
+        _fact(project, "Project", "id"),
+        _fact(f"{len(lots)} in {len(orders)} orders", "Lots"),
+        _fact(_money(ceiling), "Ceiling", "money", f"allocations {_money(total)}"),
     ]
     estimates = [x["estimate"] or {} for x in lots]
     priced = [e for e in estimates if e.get("priced")]
     if priced:
         worst = sum(Decimal(e["worst_usd"]) for e in priced)
         expected = sum(Decimal(e.get("expected_usd") or e["typical_usd"]) for e in priced)
-        line = f"belt's estimate: worst {_money(worst)}, expected {_money(expected)}"
-        if len(priced) < len(lots):
-            line += f" ({len(lots) - len(priced)} lots have no price on record)"
-        head.append(line)
+        unpriced = len(lots) - len(priced)
+        head.append(_fact(_money(worst), "Worst case", "money",
+                          f"belt's estimate; {unpriced} lots have no price on record"
+                          if unpriced else "belt's estimate, at full price"))  # fmt: skip
+        head.append(_fact(_money(expected), "Expected", "money"))
     else:
-        head.append("belt has no prices for these lots; allocations are the requester's figures")
+        head.append(_fact("none on record", "Prices",
+                          note="allocations are the requester's figures"))  # fmt: skip
     modes = sorted({x["mode"] for x in lots})
     if modes != ["sync"]:
         counts = ", ".join(f"{sum(1 for x in lots if x['mode'] == m)} {m}" for m in modes)
-        head.append(f"Sent as: {counts} (flex and batch assumed at half price; worst case is "
-                    "full price)")  # fmt: skip
+        head.append(_fact(counts, "Sent as", note="flex and batch assumed at half price"))
     answered = sum(e.get("already_answered", 0) for e in estimates)
     if answered:
-        head.append(f"{answered} requests already answered are not sent again")
+        head.append(_fact(f"{answered:,} requests", "Already answered", note="not sent again"))
     if funding:
-        head.append(f"Funding: {funding}")
+        head.append(_fact(funding, "Funding", "id"))
     holds = sum(1 for x in lots if x["hold_after"])
     if holds:
-        head.append(f"Stops for a look after {holds} lot(s) seal")
+        head.append(_fact(f"after {holds} lot(s) seal", "Stops for a look"))
     prefix, suffix = shared_name([x["order"] for x in lots])
     if prefix or suffix:
-        head.append(f"All named: {prefix}…{suffix}")
-    in_thread = lots if len(lots) > CARD_LOT_LINES else []
+        head.append(_fact(f"{prefix}…{suffix}"[:80], "All named", "id"))
+    in_thread = lots if summarise or len(lots) > CARD_LOT_LINES else []
     if in_thread:
         by_model: dict[str, list] = {}
         for x in lots:
             by_model.setdefault(x["model"], []).append(x["allocation_usd"])
         ranked = sorted(by_model.items(), key=lambda kv: (-sum(kv[1]), kv[0]))
-        listing = [f"{len(lots)} lots across {len(by_model)} models; each is listed in the thread"]
-        listing += [f"{model}: {len(v)} lot{'s' if len(v) > 1 else ''}, {_money(sum(v))}"
-                    for model, v in ranked[:CARD_MODEL_LINES]]  # fmt: skip
+        listing = [{"title": model[:80], "facts": [
+            _fact(f"{len(v)} lot{'s' if len(v) > 1 else ''}"), _fact(_money(sum(v)), role="money"),
+        ]} for model, v in ranked[:CARD_MODEL_LINES]]  # fmt: skip
         if len(ranked) > CARD_MODEL_LINES:
             more = ranked[CARD_MODEL_LINES:]
-            listing.append(f"... and {len(more)} more models, "
-                           f"{_money(sum(sum(v) for _, v in more))}")  # fmt: skip
+            listing.append({"title": f"and {len(more)} more models", "facts": [
+                _fact(_money(sum(sum(v) for _, v in more)), role="money")]})  # fmt: skip
+        lots_title = f"{len(lots)} lots across {len(by_model)} models (each listed in the thread)"
     else:
-        listing = [_lot_line(x, prefix, suffix) for x in lots]
+        listing = [_lot_row(x, prefix, suffix) for x in lots]
+        lots_title = "Lots"
     sections = [
-        {"provenance": "computed", "title": "Plan", "text": "\n".join(head)},
-        {"provenance": "computed", "title": "Lots", "text": "\n".join(listing)},
+        {"provenance": "computed", "title": "Plan", "facts": head},
+        {"provenance": "computed", "title": lots_title, "rows": listing},
     ]
     if supersedes_id:
         old_ceiling = conn.execute(
@@ -361,10 +382,10 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
     }
     # Past the tipping point every lot goes under the card, in the same ask: the hash
     # covers them too.
-    overflow = [{"provenance": "computed", "title": f"Lots {i + 1}-{min(i + 15, len(in_thread))}",
-                 "place": "thread",
-                 "text": "\n".join(_lot_line(x, prefix, suffix) for x in in_thread[i:i + 15])}
-                for i in range(0, len(in_thread), 15)]  # fmt: skip
+    overflow = [{"provenance": "computed", "place": "thread",
+                 "title": f"Lots {i + 1}-{min(i + 60, len(in_thread))}",
+                 "rows": [_lot_row(x, prefix, suffix) for x in in_thread[i:i + 60]]}
+                for i in range(0, len(in_thread), 60)]  # fmt: skip
     ask["sections"] += overflow
     numbers = {"ceiling_usd": str(ceiling), "allocations_usd": str(total), "lots": len(lots),
                "orders": len(orders)}  # fmt: skip
@@ -429,6 +450,17 @@ def request_approval(
     request_id = f"p{plan_id}-{uuid.uuid4().hex[:12]}"
     expires_at = (now or datetime.now(UTC)) + expires_in
     ask, overflow, numbers = build_plan_card(conn, plan_id, request_id, expires_at)
+    if not overflow:
+        # A dozen long-named lots may not fit on a card. Ask the bot how long this one is,
+        # and fall back to the summary layout if it would be refused. A bot that cannot
+        # be reached is found out by the post itself.
+        try:
+            bot.preview_ask(ask)
+        except BotError as error:
+            if "422" in str(error):
+                ask, overflow, numbers = build_plan_card(
+                    conn, plan_id, request_id, expires_at, summarise=True
+                )
     if supersedes_id:
         # Post the new version under the card it replaces, when that card is known.
         prior = conn.execute(
@@ -512,13 +544,16 @@ def request_registration(
     ).hexdigest()
     request_id = f"r{protocol_id}-{uuid.uuid4().hex[:12]}"
     expires_at = (now or datetime.now(UTC)) + expires_in
-    summary = [f"Protocol {slug} · project {project}", f"Register as: {label}",
-               f"Hash {digest[:HASH_PREFIX]} (match this to the one in your conversation)"]  # fmt: skip
     clauses = (spec or {}).get("recovery") or []
-    summary.append(f"Recovery clauses: {len(clauses)}" if clauses else
-                   "Recovery clauses: none (no patches, no resampling; asks on everything)")  # fmt: skip
+    summary = [
+        _fact(slug, "Protocol", "id"), _fact(project, "Project", "id"),
+        _fact(label, "Register as"),
+        _fact(digest[:HASH_PREFIX], "Hash", "id", "match this to the one in your conversation"),
+        _fact(str(len(clauses)), "Recovery clauses",
+              note=None if clauses else "no patches, no resampling; asks on everything"),
+    ]  # fmt: skip
     sections = [
-        {"provenance": "computed", "title": "Registration", "text": "\n".join(summary)},
+        {"provenance": "computed", "title": "Registration", "facts": summary},
         {"provenance": "computed", "title": "If ignored",
          "text": "The protocol stays unregistered. Unanswered means no."},
     ]
