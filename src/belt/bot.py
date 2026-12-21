@@ -20,6 +20,7 @@ class BotError(RuntimeError):
 
 class Bot(Protocol):
     def post_ask(self, ask: dict) -> dict: ...
+    def preview_ask(self, ask: dict) -> dict: ...
     def post_notice(self, notice: dict) -> dict: ...
     def put_status(self, message_id: str, update: dict) -> None: ...
     def post_thread(self, message_id: str, channel_id: str, sections: list[dict]) -> dict: ...
@@ -54,6 +55,10 @@ class HttpBot:
 
     def post_ask(self, ask: dict) -> dict:
         return self._call("POST", "/v1/asks", ask, retry=True)
+
+    def preview_ask(self, ask: dict) -> dict:
+        """What the card would look like and how long it is. Posts nothing."""
+        return self._call("POST", "/v1/asks/preview", ask)
 
     def post_notice(self, notice: dict) -> dict:
         return self._call("POST", "/v1/notices", notice, retry=True)

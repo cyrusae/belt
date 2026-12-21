@@ -6,7 +6,7 @@ import httpx2 as httpx
 import pytest
 
 from belt import approvals, estimate, prices
-from tests.test_approvals import NOW, FakeBot
+from tests.test_approvals import NOW, FakeBot, flat
 from tests.test_import_harness import conn, count  # noqa: F401
 from tests.test_linkers import repo  # noqa: F401
 
@@ -103,8 +103,8 @@ def test_an_allocation_left_out_defaults_to_belts_worst_case(conn, fresh_lot):  
     assert allocation == Decimal("0.0006") and stored["price"]["origin"] == "test"
     bot = FakeBot()
     approvals.request_approval(conn, bot, plan_id, now=NOW)
-    head = bot.asks[0]["sections"][0]["text"]
-    assert "belt's estimate: worst $0.00, expected $0.00" in head
+    head = flat(bot.asks[0]["sections"][0])
+    assert "Worst case $0.00 belt's estimate, at full price\nExpected $0.00" in head
 
 
 def test_mode_halves_the_expected_cost_but_not_the_worst_case(conn, fresh_lot):  # noqa: F811
@@ -121,8 +121,8 @@ def test_mode_halves_the_expected_cost_but_not_the_worst_case(conn, fresh_lot): 
     bot = FakeBot()
     approvals.request_approval(conn, bot, a, now=NOW)
     approvals.request_approval(conn, bot, b, now=NOW)
-    text = "\n".join(s["text"] for s in bot.asks[1]["sections"])
-    assert "Sent as: 1 flex" in text and "sent as sync -> flex" in text
+    text = "\n".join(flat(s) for s in bot.asks[1]["sections"])
+    assert "Sent as 1 flex" in text and "sent as sync -> flex" in text
     assert bot.asks[1]["reply_to"] == "m1"  # posted under the card it replaces
     with pytest.raises(approvals.NotAllowed, match="sync, flex or batch"):
         approvals.create_plan(conn, "study", [{"lot_id": fresh_lot, "mode": "later"}], 5, note="n")
@@ -135,7 +135,7 @@ def test_a_plan_with_no_prices_says_whose_figures_it_shows(conn, repo):  # noqa:
         conn, "study", [{"lot_id": lot, "allocation_usd": 1}], 5, note="n"
     )
     approvals.request_approval(conn, bot, plan_id, now=NOW)
-    assert "allocations are the requester's figures" in bot.asks[0]["sections"][0]["text"]
+    assert "allocations are the requester's figures" in flat(bot.asks[0]["sections"][0])
 
 
 def test_posting_a_card_is_retried_once_when_no_answer_comes_back():
