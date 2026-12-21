@@ -3,7 +3,7 @@
 #   export BELT_DSN=postgresql://belt:belt@localhost:54329/belt
 services:
   db:
-    image: postgres:17
+    image: postgres:19
     environment:
       POSTGRES_USER: belt
       POSTGRES_PASSWORD: belt
@@ -11,7 +11,8 @@ services:
     ports:
       - "127.0.0.1:54329:5432"
     volumes:
-      - belt-pg:/var/lib/postgresql/data
+      # Images from 18 on keep data in /var/lib/postgresql/<major>/docker.
+      - belt-pg19:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U belt -d belt"]
       interval: 2s
@@ -19,4 +20,4 @@ services:
       retries: 30
 
 volumes:
-  belt-pg:
+  belt-pg19:
