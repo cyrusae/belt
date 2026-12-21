@@ -128,7 +128,8 @@ def link_external(conn: psycopg.Connection, project: str, prefix: str = "upstrea
     for slug, word, sample, response_id, props in conn.execute(
         "SELECT o.slug, li.item_key, li.sample_index, r.id, r.extra->'properties' FROM \"order\" o "
         "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
-        "JOIN lot_item li ON li.lot_id = l.id JOIN response r ON r.request_id = li.request_id "
+        "JOIN lot_item li ON li.lot_id = l.id JOIN run_item ri ON ri.lot_item_id = li.id "
+        "JOIN response r ON r.id = ri.response_id "
         "WHERE p.project_id = %s AND p.label = 'external' AND o.kind = 'elicitation'",
         (project_id,),
     ):
@@ -256,8 +257,14 @@ def link_units(conn: psycopg.Connection, project: str, condition: str) -> Counte
         "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
         "JOIN lot_item li ON li.lot_id = l.id "
         "JOIN response r ON r.request_id = li.request_id AND r.status = 'ok' "
+        "WHERE p.project_id = %s AND o.kind = 'elicitation' "
+        # Responses belt did not collect have no request; reach them through their run.
+        "UNION SELECT li.item_key, r.id, r.response_text, r.extra->'properties' "
+        'FROM "order" o JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id '
+        "JOIN lot_item li ON li.lot_id = l.id JOIN run_item ri ON ri.lot_item_id = li.id "
+        "JOIN response r ON r.id = ri.response_id AND r.request_id IS NULL "
         "WHERE p.project_id = %s AND o.kind = 'elicitation'",
-        (project_id,),
+        (project_id, project_id),
     )
     for word, response_id, text, parsed in rows:
         stats["source_responses_parsed"] += 1
