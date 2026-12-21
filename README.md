@@ -64,7 +64,9 @@ Agents authenticate with their own tokens, made with `uv run python -m belt.clie
 
 The service checks once a minute for requests nobody answered in time and closes them.
 
-Not built yet: anything that sends requests to a model, cost estimates, grants, and recovery clauses. This has not been run against a live bot.
+belt estimates what a lot could cost from prices on record (`uv run python -m belt.prices fetch-openrouter`, or `set` to enter one by hand). A plan that leaves out a lot's allocation gets belt's worst case for it.
+
+Not built yet: anything that sends requests to a model, grants, and recovery clauses. This has not been run against a live bot.
 
 Tests and lint run locally:
 

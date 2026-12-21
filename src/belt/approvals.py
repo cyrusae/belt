@@ -22,6 +22,7 @@ from decimal import Decimal
 
 import psycopg
 
+from belt import estimate
 from belt.bot import Bot, BotError
 
 HASH_PREFIX = 12  # characters of the hash that travel in a button (rtfc's contract)
@@ -98,6 +99,19 @@ def create_plan(
     missing = sorted(set(ids) - set(known))
     if missing:
         raise NotAllowed(f"These lots are not in project {project!r}: {missing}.")
+    # belt's own figures for each lot. An allocation left out defaults to the worst case.
+    lots = [dict(x) for x in lots]
+    for x in lots:
+        x["estimate"] = estimate.estimate_lot(conn, x["lot_id"])
+        if x.get("allocation_usd") is None:
+            if not x["estimate"]["priced"]:
+                route = x["estimate"]["route"]
+                raise NotAllowed(
+                    f"belt has no price for {route['model']} via {route['api_provider']}, so it "
+                    f"cannot work out an allocation for lot {x['lot_id']}. Give allocation_usd "
+                    "for that lot yourself, or have a price recorded (belt.prices)."
+                )
+            x["allocation_usd"] = x["estimate"]["worst_usd"]
     total = sum(Decimal(str(x["allocation_usd"])) for x in lots)
     if total > Decimal(str(ceiling_usd)):
         raise NotAllowed(
@@ -132,10 +146,10 @@ def create_plan(
          supersedes),
     ).fetchone()[0]  # fmt: skip
     conn.cursor().executemany(
-        "INSERT INTO plan_lot (plan_id, lot_id, allocation_usd, depends_on, hold_after) "
-        "VALUES (%s, %s, %s, %s, %s)",
+        "INSERT INTO plan_lot (plan_id, lot_id, allocation_usd, depends_on, hold_after, "
+        "estimate) VALUES (%s, %s, %s, %s, %s, %s)",
         [(plan_id, x["lot_id"], x["allocation_usd"], x.get("depends_on", []),
-          x.get("hold_after", False)) for x in lots],
+          x.get("hold_after", False), json.dumps(x["estimate"])) for x in lots],
     )  # fmt: skip
     conn.commit()
     return plan_id
@@ -148,7 +162,7 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     rows = conn.execute(
         "SELECT l.id, l.content_hash, l.n_items, l.params, o.id, o.slug, o.kind, "
         "s.route_model_id, s.api_provider, s.inference_provider, pl.allocation_usd, "
-        "pl.hold_after, p.slug, p.label, p.registered_at "
+        "pl.hold_after, p.slug, p.label, p.registered_at, pl.estimate "
         'FROM plan_lot pl JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
         "JOIN setup s ON s.id = o.setup_id JOIN protocol p ON p.id = o.protocol_id "
         "WHERE pl.plan_id = %s ORDER BY o.slug, l.id",
@@ -156,7 +170,7 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     ).fetchall()
     keys = ("lot_id", "lot_hash", "n_items", "params", "order_id", "order", "kind", "model",
             "api_provider", "inference_provider", "allocation_usd", "hold_after", "protocol",
-            "label", "registered_at")  # fmt: skip
+            "label", "registered_at", "estimate")  # fmt: skip
     return [dict(zip(keys, row, strict=True)) for row in rows]
 
 
@@ -252,6 +266,20 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         f"{len(lots)} lots in {len(orders)} orders · project {project}",
         f"Ceiling {_money(ceiling)} · allocations {_money(total)}",
     ]
+    estimates = [x["estimate"] or {} for x in lots]
+    priced = [e for e in estimates if e.get("priced")]
+    if priced:
+        worst = sum(Decimal(e["worst_usd"]) for e in priced)
+        typical = sum(Decimal(e["typical_usd"]) for e in priced)
+        line = f"belt's estimate: worst {_money(worst)}, typical {_money(typical)}"
+        if len(priced) < len(lots):
+            line += f" ({len(lots) - len(priced)} lots have no price on record)"
+        head.append(line)
+    else:
+        head.append("belt has no prices for these lots; allocations are the requester's figures")
+    answered = sum(e.get("already_answered", 0) for e in estimates)
+    if answered:
+        head.append(f"{answered} requests already answered are not sent again")
     if funding:
         head.append(f"Funding: {funding}")
     holds = sum(1 for x in lots if x["hold_after"])
