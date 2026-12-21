@@ -17,6 +17,10 @@ import psycopg
 
 from belt import prices
 
+# What the cheaper ways of sending usually cost, as a share of the full price. Assumed, not
+# quoted by a provider: in the imported grounding-gap runs, flex and batch calls cost
+# between 0.4 and 0.55 of full-price calls per token for the same model.
+MODE_SHARE = {"sync": Decimal(1), "flex": Decimal("0.5"), "batch": Decimal("0.5")}
 DEFAULT_MAX_TOKENS = 1024  # assumed when neither the lot nor the request sets a limit
 CENT = Decimal("0.0001")
 
@@ -35,8 +39,12 @@ def _chars(body: dict | None) -> int:
     return len(json.dumps(body, ensure_ascii=False))
 
 
-def estimate_lot(conn: psycopg.Connection, lot_id: int, as_if_new: bool = False) -> dict:
-    """`as_if_new` prices every request as though none had been answered. It is for checking
+def estimate_lot(conn: psycopg.Connection, lot_id: int, as_if_new: bool = False,
+                 mode: str = "sync") -> dict:  # fmt: skip
+    """`mode` only affects `expected_usd`: the worst case is always the full price, because
+    a cheaper mode can fall back to it.
+
+    `as_if_new` prices every request as though none had been answered. It is for checking
     the estimator against lots that have already run."""
     row = conn.execute(
         "SELECT l.params, l.order_id, s.api_provider, s.route_model_id, s.inference_provider "
@@ -81,7 +89,8 @@ def estimate_lot(conn: psycopg.Connection, lot_id: int, as_if_new: bool = False)
         "to_send": len(to_send), "input_tokens": input_tokens, "worst_output_tokens": worst_output,
         "typical_from": f"{seen[2]} earlier responses in this order" if from_history
                         else "half the output limit",
-        "priced": False, "worst_usd": None, "typical_usd": None, "price": None,
+        "priced": False, "worst_usd": None, "typical_usd": None, "expected_usd": None,
+        "mode": mode, "price": None,
         "route": {"api_provider": api_provider, "model": model,
                   "inference_provider": inference_provider},
     }  # fmt: skip
@@ -93,6 +102,7 @@ def estimate_lot(conn: psycopg.Connection, lot_id: int, as_if_new: bool = False)
             priced=True,
             worst_usd=str(worst.quantize(CENT, rounding="ROUND_UP")),
             typical_usd=str(typical.quantize(CENT, rounding="ROUND_UP")),
+            expected_usd=str((typical * MODE_SHARE[mode]).quantize(CENT, rounding="ROUND_UP")),
             price={"id": price["id"], "origin": price["origin"],
                    "recorded_at": price["recorded_at"].isoformat(),
                    "prompt_usd_per_mtok": str((price["prompt_usd"] * 1_000_000).normalize()),

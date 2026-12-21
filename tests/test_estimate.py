@@ -104,7 +104,28 @@ def test_an_allocation_left_out_defaults_to_belts_worst_case(conn, fresh_lot):  
     bot = FakeBot()
     approvals.request_approval(conn, bot, plan_id, now=NOW)
     head = bot.asks[0]["sections"][0]["text"]
-    assert "belt's estimate: worst $0.00, typical $0.00" in head
+    assert "belt's estimate: worst $0.00, expected $0.00" in head
+
+
+def test_mode_halves_the_expected_cost_but_not_the_worst_case(conn, fresh_lot):  # noqa: F811
+    prices.record(conn, "hf", "lab/Subject-1", Decimal("0.001"), Decimal("0.002"), "test")
+    sync = estimate.estimate_lot(conn, fresh_lot)
+    flex = estimate.estimate_lot(conn, fresh_lot, mode="flex")
+    assert flex["worst_usd"] == sync["worst_usd"] == "0.6000"
+    assert Decimal(flex["expected_usd"]) * 2 == Decimal(sync["expected_usd"])
+    # The mode is part of what a plan's approval covers, and shows on the card and in a diff.
+    a = approvals.create_plan(conn, "study", [{"lot_id": fresh_lot}], 5, note="n")
+    b = approvals.create_plan(conn, "study", [{"lot_id": fresh_lot, "mode": "flex"}], 5,
+                              note="n", supersedes=a)  # fmt: skip
+    assert a != b
+    bot = FakeBot()
+    approvals.request_approval(conn, bot, a, now=NOW)
+    approvals.request_approval(conn, bot, b, now=NOW)
+    text = "\n".join(s["text"] for s in bot.asks[1]["sections"])
+    assert "Sent as: 1 flex" in text and "sent as sync -> flex" in text
+    assert bot.asks[1]["reply_to"] == "m1"  # posted under the card it replaces
+    with pytest.raises(approvals.NotAllowed, match="sync, flex or batch"):
+        approvals.create_plan(conn, "study", [{"lot_id": fresh_lot, "mode": "later"}], 5, note="n")
 
 
 def test_a_plan_with_no_prices_says_whose_figures_it_shows(conn, repo):  # noqa: F811
@@ -115,3 +136,28 @@ def test_a_plan_with_no_prices_says_whose_figures_it_shows(conn, repo):  # noqa:
     )
     approvals.request_approval(conn, bot, plan_id, now=NOW)
     assert "allocations are the requester's figures" in bot.asks[0]["sections"][0]["text"]
+
+
+def test_posting_a_card_is_retried_once_when_no_answer_comes_back():
+    from belt.bot import BotError, HttpBot
+
+    calls = []
+
+    def flaky(request):
+        calls.append(request.content)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("lost")
+        return httpx.Response(201, json={"channel_id": "c", "message_id": "m"})
+
+    bot = HttpBot("http://bot", "t", transport=httpx.MockTransport(flaky))
+    assert bot.post_ask({"request_id": "r"})["message_id"] == "m"
+    assert len(calls) == 2 and calls[0] == calls[1]  # identical, so the bot can recognise it
+
+    def refuses(request):
+        calls.append(request.content)
+        return httpx.Response(422, text="computed content needs 2400 characters")
+
+    calls.clear()
+    with pytest.raises(BotError, match="422"):
+        HttpBot("http://bot", "t", transport=httpx.MockTransport(refuses)).post_ask({})
+    assert len(calls) == 1  # a refusal is not retried
