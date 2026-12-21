@@ -217,3 +217,16 @@ def test_shared_name_keeps_only_what_tells_lots_apart():
     assert approvals.shared_name(names) == ("exp1-gen-", "-gpv-ftm")
     assert approvals.shared_name(["alpha", "beta"]) == ("", "")
     assert approvals.shared_name(["only-one"]) == ("", "")
+
+
+def test_a_long_plan_gets_a_summary_card_and_every_lot_in_the_thread(conn, lots, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(approvals, "CARD_LOT_LINES", 3)
+    bot = FakeBot()
+    asked(conn, bot, plan(conn, lots))
+    sections = bot.asks[0]["sections"]
+    summary = next(s["text"] for s in sections if s["title"] == "Lots")
+    assert summary.startswith(f"{len(lots)} lots across 3 models; each is listed in the thread")
+    assert "lab/coder: 2 lots, $2.00" in summary
+    threaded = [s for s in sections if s.get("place") == "thread"]
+    assert sum(s["text"].count(" items · ") for s in threaded) == len(lots)
+    assert " items · " not in summary  # never split between card and thread
