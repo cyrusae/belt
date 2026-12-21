@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import approvals, clients, db
+from belt import approvals, clients, db, estimate
 from belt.bot import Bot, BotError, HttpBot
 
 router = APIRouter()
@@ -76,7 +76,8 @@ def _plan_project(conn: psycopg.Connection, plan_id: int) -> str:
 
 class PlanLot(BaseModel):
     lot_id: int
-    allocation_usd: Decimal = Field(ge=0)
+    # Leave out to use belt's worst-case estimate for the lot.
+    allocation_usd: Decimal | None = Field(default=None, ge=0)
     depends_on: list[int] = []
     hold_after: bool = False
 
@@ -187,3 +188,12 @@ def list_approvals(conn: Conn, client: Reader, status: str | None = None) -> lis
 def may_start(lot_id: int, conn: Conn, client: Reader, next_cost_usd: Decimal = Decimal(0)) -> dict:
     ok, reason = approvals.may_start(conn, lot_id, next_cost_usd)
     return {"lot_id": lot_id, "may_start": ok, "reason": reason}
+
+
+@router.get("/lots/{lot_id}/estimate")
+def estimate_lot(lot_id: int, conn: Conn, client: Reader) -> dict:
+    """What sending this lot could cost. Reads prices on record; spends nothing."""
+    try:
+        return estimate.estimate_lot(conn, lot_id)
+    except ValueError as missing:
+        raise HTTPException(404, str(missing)) from missing
