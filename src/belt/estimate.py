@@ -1,7 +1,8 @@
 """What a lot could cost, before anything is sent.
 
 Worst case: every request that still has to be sent uses its whole output limit, and its
-input is counted at one token per four characters (which errs high). That is the figure an
+input is counted at one token per two bytes (about double what English text needs). It is
+the same bound the runner sets aside before sending each request. That is the figure an
 allocation defaults to. Typical: where the same order has answered before, the average
 tokens it actually used; otherwise half the output limit.
 
@@ -16,6 +17,7 @@ from decimal import Decimal
 import psycopg
 
 from belt import prices
+from belt.providers import openrouter
 
 # What the cheaper ways of sending usually cost, as a share of the full price. Assumed, not
 # quoted by a provider: in the imported grounding-gap runs, flex and batch calls cost
@@ -68,7 +70,7 @@ def estimate_lot(conn: psycopg.Connection, lot_id: int, as_if_new: bool = False,
     input_tokens = worst_output = 0
     for body, params in to_send:
         params = params or {}
-        input_tokens += -(-_chars(body) // 4)
+        input_tokens += openrouter.input_tokens_at_most(body)
         worst_output += int(limit_default or params.get("max_tokens")
                             or params.get("max_completion_tokens") or DEFAULT_MAX_TOKENS)  # fmt: skip
     seen = conn.execute(

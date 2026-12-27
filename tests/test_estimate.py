@@ -19,7 +19,7 @@ def lot_of(conn, slug):  # noqa: F811
 
 @pytest.fixture
 def fresh_lot(conn, repo):  # noqa: F811
-    """A lot of two requests nobody has answered, 400 characters each, limit 100 tokens."""
+    """A lot of two requests nobody has answered, 400 characters each (at most 216 tokens), limit 100 tokens."""
     order_id, setup_id, project_id = conn.execute(
         'SELECT o.id, o.setup_id, p.project_id FROM "order" o JOIN protocol p '
         "ON p.id = o.protocol_id WHERE o.slug = 'exp1-gen-m1'"
@@ -50,8 +50,8 @@ def test_worst_case_uses_the_whole_output_limit(conn, fresh_lot):  # noqa: F811
     assert estimate.estimate_lot(conn, fresh_lot)["priced"] is False
     prices.record(conn, "hf", "lab/Subject-1", Decimal("0.000001"), Decimal("0.000002"), "test")
     est = estimate.estimate_lot(conn, fresh_lot)
-    assert (est["to_send"], est["input_tokens"], est["worst_output_tokens"]) == (2, 200, 200)
-    assert Decimal(est["worst_usd"]) == Decimal("0.0006")  # 200 x $1/M + 200 x $2/M
+    assert (est["to_send"], est["input_tokens"], est["worst_output_tokens"]) == (2, 432, 200)
+    assert Decimal(est["worst_usd"]) == Decimal("0.0009")  # 432 x $1/M + 200 x $2/M, up
     assert est["price"]["origin"] == "test" and est["price"]["completion_usd_per_mtok"] == "2"
     assert est["typical_from"] == "half the output limit"
     # Once the order has answers with token counts, the typical figure comes from those.
@@ -59,7 +59,7 @@ def test_worst_case_uses_the_whole_output_limit(conn, fresh_lot):  # noqa: F811
     est = estimate.estimate_lot(conn, fresh_lot)
     assert "earlier responses in this order" in est["typical_from"]
     assert Decimal(est["typical_usd"]) == Decimal("0.0002")  # 2 x (50 x $1/M + 10 x $2/M), up
-    assert Decimal(est["worst_usd"]) == Decimal("0.0006")
+    assert Decimal(est["worst_usd"]) == Decimal("0.0009")
 
 
 def test_requests_already_answered_cost_nothing(conn, repo):  # noqa: F811
@@ -100,7 +100,7 @@ def test_an_allocation_left_out_defaults_to_belts_worst_case(conn, fresh_lot):  
     allocation, stored = conn.execute(
         "SELECT allocation_usd, estimate FROM plan_lot WHERE plan_id = %s", (plan_id,)
     ).fetchone()
-    assert allocation == Decimal("0.0006") and stored["price"]["origin"] == "test"
+    assert allocation == Decimal("0.0009") and stored["price"]["origin"] == "test"
     bot = FakeBot()
     approvals.request_approval(conn, bot, plan_id, now=NOW)
     head = flat(bot.asks[0]["sections"][0])
@@ -111,7 +111,7 @@ def test_mode_halves_the_expected_cost_but_not_the_worst_case(conn, fresh_lot): 
     prices.record(conn, "hf", "lab/Subject-1", Decimal("0.001"), Decimal("0.002"), "test")
     sync = estimate.estimate_lot(conn, fresh_lot)
     flex = estimate.estimate_lot(conn, fresh_lot, mode="flex")
-    assert flex["worst_usd"] == sync["worst_usd"] == "0.6000"
+    assert flex["worst_usd"] == sync["worst_usd"] == "0.8320"
     assert Decimal(flex["expected_usd"]) * 2 == Decimal(sync["expected_usd"])
     # The mode is part of what a plan's approval covers, and shows on the card and in a diff.
     a = approvals.create_plan(conn, "study", [{"lot_id": fresh_lot}], 5, note="n")

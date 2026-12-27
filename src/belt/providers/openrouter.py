@@ -1,0 +1,186 @@
+"""OpenRouter chat completions: build the request, read the answer.
+
+Reading is strict about what makes an answer usable and lenient about everything else.
+A response is `ok` only if it is an answer to the request that was sent, from the setup
+that was asked for. Everything else is an `error`, kept with whatever came back, and the
+request stays unanswered. What a model chose to say is never an error: a refusal, a
+filtered answer and an answer cut off at the token limit are all `ok`, with a flag.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from decimal import Decimal
+
+URL = "https://openrouter.ai/api/v1/chat/completions"
+KEY_ENV = "OPENROUTER_API_KEY"
+# Keys a lot may not set: belt reads one whole answer per request and runs no tools.
+NOT_SENDABLE = ("stream", "n", "tools", "tool_choice", "functions", "model", "messages",
+                "provider", "usage")  # fmt: skip
+MAX_TOKENS_SANE = 10_000_000
+
+
+def max_tokens(lot_params: dict, default: int) -> int:
+    return int(lot_params.get("max_tokens") or lot_params.get("max_completion_tokens") or default)
+
+
+def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None) -> dict:
+    """The JSON to send. `setup` is the setup row as a dict."""
+    payload = {**(setup.get("sampling") or {}), **lot_params}
+    for key in NOT_SENDABLE:
+        payload.pop(key, None)
+    payload.update(model=setup["route_model_id"], messages=request_body["messages"],
+                   usage={"include": True})  # fmt: skip
+    if setup.get("inference_provider"):
+        # One provider, no fallback: a different provider is a different setup.
+        pin = {"only": [setup["inference_provider"]], "allow_fallbacks": False}
+        if setup.get("precision"):
+            pin["quantizations"] = [setup["precision"]]
+        payload["provider"] = pin
+    if setup.get("reasoning") is not None:
+        payload["reasoning"] = setup["reasoning"]
+    if seed is not None:
+        payload["seed"] = seed
+    return payload
+
+
+def _text(content) -> str | None:
+    """Message content as text. A list of parts is joined; anything else is no text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [p.get("text") for p in content if isinstance(p, dict) and p.get("type") == "text"]
+        if parts and all(isinstance(p, str) for p in parts):
+            return "".join(parts)
+    return None
+
+
+def _count(value) -> int | None:
+    if type(value) is int and 0 <= value <= MAX_TOKENS_SANE:
+        return value
+    return None
+
+
+def _same_model(asked: str, served) -> bool:
+    """OpenRouter may answer with a dated id (vendor/model-2026-01-01) and drops a variant
+    suffix (vendor/model:nitro). Both are the model that was asked for. A longer name is
+    not: vendor/model-mini is a different model."""
+    if not isinstance(served, str):
+        return True  # not stated; nothing to compare
+    base, got = asked.split(":")[0].lower(), served.split(":")[0].lower()
+    return got.startswith(base) and re.fullmatch(r"[-.@\d]*", got[len(base) :]) is not None
+
+
+def _same_provider(pinned: str, served) -> bool:
+    if not isinstance(served, str):
+        return False
+    squash = lambda s: "".join(c for c in s.lower() if c.isalnum())
+    return squash(served) == squash(pinned)
+
+
+def read(body: dict, setup: dict, price: dict | None) -> dict:
+    """Turn a 2xx JSON body into the fields of a response row.
+
+    `cost_usd` may come back None; the caller then assumes the worst case. `flags` lists
+    everything unusual, whether or not it made the response an error.
+    """
+    flags: list[str] = []
+    out = {"status": "ok", "error": None, "response_text": None, "reasoning_text": None,
+           "finish_reason": None, "prompt_tokens": None, "completion_tokens": None,
+           "reasoning_tokens": None, "cost_usd": None, "cost_source": None,
+           "served_by": None, "served_model": None, "service_tier": None, "flags": flags}  # fmt: skip
+
+    def fail(reason: str) -> dict:
+        out.update(status="error", error=reason)
+        return out
+
+    for key, column in (("provider", "served_by"), ("model", "served_model"),
+                        ("service_tier", "service_tier")):  # fmt: skip
+        if isinstance(body.get(key), str):
+            out[column] = body[key][:200]
+
+    usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+    out["prompt_tokens"] = _count(usage.get("prompt_tokens"))
+    out["completion_tokens"] = _count(usage.get("completion_tokens"))
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict):
+        out["reasoning_tokens"] = _count(details.get("reasoning_tokens"))
+    if not usage:
+        flags.append("no_usage")
+    elif out["prompt_tokens"] is None or out["completion_tokens"] is None:
+        flags.append("bad_usage")
+    reported = usage.get("cost")
+    if isinstance(reported, (int, float)) and not isinstance(reported, bool) \
+            and math.isfinite(reported) and reported >= 0:  # fmt: skip
+        out.update(cost_usd=Decimal(str(reported)), cost_source="reported")
+    else:
+        if reported is not None:
+            flags.append("bad_cost")
+        if price and out["prompt_tokens"] is not None and out["completion_tokens"] is not None:
+            out.update(cost_source="estimated from tokens",
+                       cost_usd=out["prompt_tokens"] * price["prompt_usd"]
+                       + out["completion_tokens"] * price["completion_usd"])  # fmt: skip
+
+    if body.get("error"):
+        return fail(f"error in the body of a successful answer: {str(body['error'])[:300]}")
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return fail("the answer has no choices in it")
+    if len(choices) > 1:
+        flags.append("more_than_one_choice")
+    choice = choices[0]
+    if choice.get("error"):
+        return fail(f"the provider reported an error: {str(choice['error'])[:300]}")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        return fail("the answer has no message in it")
+    finish = choice.get("finish_reason")
+    out["finish_reason"] = finish[:60] if isinstance(finish, str) else None
+    if out["finish_reason"] == "error":
+        return fail("the provider stopped with finish_reason 'error'")
+
+    reasoning = message.get("reasoning") or message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        out["reasoning_text"] = reasoning
+    text = _text(message.get("content"))
+    out["response_text"] = text
+    if message.get("tool_calls"):
+        flags.append("tool_calls")
+
+    if not _same_model(setup["route_model_id"], body.get("model")):
+        return fail(f"answered by model {out['served_model']!r}, not {setup['route_model_id']!r}")
+    pin = setup.get("inference_provider")
+    if pin and not _same_provider(pin, body.get("provider")):
+        return fail(f"served by {out['served_by']!r}, not the pinned provider {pin!r}")
+
+    if out["finish_reason"] == "length":
+        flags.append("truncated")
+    if text is None or not text.strip():
+        refusal = message.get("refusal")
+        if isinstance(refusal, str) and refusal.strip():
+            flags.append("refusal_field")  # the model's own refusal: an answer
+            out["response_text"] = ""
+        elif out["finish_reason"] == "content_filter":
+            flags.append("content_filter")  # the route's filter: an outcome, not a fault
+            out["response_text"] = text or ""
+        else:
+            what = "only reasoning" if out["reasoning_text"] else "nothing"
+            if text is None and message.get("content") is not None:
+                what = f"content of type {type(message['content']).__name__}"
+            return fail(f"no answer text ({what}, finish_reason {out['finish_reason']!r})")
+    return out
+
+
+def input_tokens_at_most(request_body: dict) -> int:
+    """An upper bound on the input tokens: one per two bytes of UTF-8, plus a little for
+    each message's wrapping. English runs near one per four bytes, so this is about double."""
+    messages = request_body.get("messages", []) if request_body else []
+    size = sum(len(str(m.get("content") or "").encode("utf-8", "replace")) for m in messages)
+    return -(-size // 2) + 8 * len(messages) + 8
+
+
+def worst_cost(price: dict, request_body: dict, limit: int) -> Decimal:
+    """The most one request can cost: the input bound plus the whole output limit."""
+    return (input_tokens_at_most(request_body) * price["prompt_usd"]
+            + limit * price["completion_usd"])  # fmt: skip

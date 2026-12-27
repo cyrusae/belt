@@ -384,6 +384,12 @@ def endless_body(sock, good):
         sock.sendall(b"1000\r\n" + b" " * 4096 + b"\r\n")
 
 
+@refusal
+def error_400_quoting_what_was_sent(sock, good):
+    # Some servers put the request, or its credentials, into the error. `good` stands in.
+    sock.sendall(http(good, "400 Bad Request"))
+
+
 SCENARIOS = {**ANSWERS, **REFUSALS}
 
 # ---- the server -----------------------------------------------------------------------------
@@ -404,6 +410,126 @@ def bot_answer(path: str) -> bytes:
         if path.endswith(end):
             return json.dumps(body).encode()
     return b"{}"
+
+
+# ---- a model provider ------------------------------------------------------------------------
+#
+# These spoil the *content* of an otherwise well-formed chat completion. `PROVIDER_OK` are
+# answers the runner must keep (the value is a flag it must record, or None);
+# `PROVIDER_BAD` must be stored as errors, leaving the request unanswered.
+
+MODEL = "vendor/model"
+PINNED = "Pinned"
+SECRET = "sk-or-test-0123456789abcdef"
+
+
+def completion(text: str | None = "Rating: 7", **changes) -> dict:
+    """What OpenRouter sends back for one chat request, as belt asks for it."""
+    body = {
+        "id": "gen-1", "object": "chat.completion", "provider": PINNED, "model": MODEL,
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": text}}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17,
+                  "cost": 0.00002},
+    }  # fmt: skip
+    body.update(changes)
+    return body
+
+
+def _choice(**changes) -> dict:
+    body = completion()
+    body["choices"][0].update(changes)
+    return body
+
+
+def _message(**changes) -> dict:
+    body = completion()
+    body["choices"][0]["message"].update(changes)
+    return body
+
+
+def _usage(**changes) -> dict:
+    body = completion()
+    body["usage"].update(changes)
+    return body
+
+
+def _without(key: str) -> dict:
+    body = completion()
+    del body[key]
+    return body
+
+
+PROVIDER_OK: dict[str, tuple[dict, str | None]] = {
+    "plain": (completion(), None),
+    "cut off at the token limit": (_choice(finish_reason="length"), "truncated"),
+    "content as a list of parts": (
+        _message(content=[{"type": "text", "text": "Rating: "}, {"type": "text", "text": "7"}]),
+        None),
+    "a dated model id": (completion(model=MODEL + "-2026-11-01"), None),
+    "provider named in another case": (completion(provider="pinned"), None),
+    "fields belt has never seen": (completion(service_tier="turbo-ultra", system_fingerprint=[1],
+                                              new_thing={"a": None}), None),
+    "the model refuses in words": (completion("I can't help with that."), None),
+    "a refusal field and no content": (_message(content=None, refusal="I won't."),
+                                       "refusal_field"),
+    "stopped by the route's filter": (_choice(finish_reason="content_filter",
+                                              message={"role": "assistant", "content": ""}),
+                                      "content_filter"),
+    "reasoning and an answer": (_message(reasoning="Let me think. " * 50), None),
+    "no usage at all": (_without("usage"), "no_usage"),
+    "usage with no cost": ({**completion(), "usage": {"prompt_tokens": 12,
+                                                      "completion_tokens": 5}}, None),
+    "token counts are negative": (_usage(prompt_tokens=-5, completion_tokens=-1), "bad_usage"),
+    "token counts are words": (_usage(prompt_tokens="twelve", completion_tokens=None), "bad_usage"),
+    "token counts are astronomical": (_usage(prompt_tokens=2**70, completion_tokens=2**70),
+                                      "bad_usage"),
+    "cost is negative": (_usage(cost=-4.0), "bad_cost"),
+    "cost is a word": (_usage(cost="free"), "bad_cost"),
+    "cost is true": (_usage(cost=True), "bad_cost"),
+    "cost is a billion dollars": (_usage(cost=1e9), "cost_above_worst_case"),
+    "two choices": ({**completion(), "choices": completion()["choices"] * 2},
+                    "more_than_one_choice"),
+    "a NUL in the answer": (completion("Rating:\x00 7"), None),
+    "a megabyte of answer": (completion("7" * 1_000_000), None),
+    "the answer is only an emoji": (completion("\U0001f937"), None),
+    "tool calls nobody asked for": (_message(tool_calls=[{"id": "x", "type": "function",
+                                    "function": {"name": "rm", "arguments": "-rf /"}}]),
+                                    "tool_calls"),
+}  # fmt: skip
+
+PROVIDER_BAD: dict[str, dict | bytes] = {
+    "no choices": _without("choices"),
+    "choices is empty": completion(choices=[]),
+    "choices is null": completion(choices=None),
+    "choices is a string": completion(choices="Rating: 7"),
+    "the choice is a string": completion(choices=["Rating: 7"]),
+    "no message": completion(choices=[{"finish_reason": "stop"}]),
+    "message is a string": completion(choices=[{"finish_reason": "stop", "message": "Rating: 7"}]),
+    "content is null": completion(None),
+    "content is empty": completion(""),
+    "content is only spaces": completion(" \n\t "),
+    "content is a number": _message(content=7),
+    "content is an object": _message(content={"text": "Rating: 7"}),
+    "content is a list of images": _message(content=[{"type": "image_url", "image_url": "x"}]),
+    "only reasoning, no answer": _message(content="", reasoning="thinking " * 100),
+    "an error inside a 200": {"error": {"message": "Provider returned error", "code": 502}},
+    "an error beside an answer": completion(error={"message": "upstream timed out", "code": 504}),
+    "an error on the choice": _choice(finish_reason="error", error={"message": "overloaded"}),
+    "finish reason is error": _choice(finish_reason="error"),
+    "a different model answered": completion(model="other/cheaper-model"),
+    "a sibling model answered": completion(model="vendor/model-mini"),
+    "a different provider served it": completion(provider="SomeoneElse"),
+    "no provider named": _without("provider"),
+    "provider is a number": completion(provider=7),
+    "cost is not a number at all": json.dumps(completion()).replace("2e-05", "NaN").encode(),
+    "a completion for a different API": {"completion": "Rating: 7", "stop_reason": "end_turn"},
+    "an empty object": {},
+}  # fmt: skip
+
+
+def provider_good(path: str) -> bytes:
+    return json.dumps(completion()).encode()
 
 
 class Hostile:
