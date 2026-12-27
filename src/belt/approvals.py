@@ -45,6 +45,39 @@ def _money(value) -> str:
     return f"${Decimal(value):,.2f}"
 
 
+# How a lot is sent. A plan may leave any of these out; belt fills in the default, stores
+# the result, hashes it and shows it on the card, so a tap always covers all four.
+DELIVERY = {  # name: (default, least, most, how the card says it)
+    "concurrency": (4, 1, 32, "{} at a time"),
+    "pause_after": (5, 1, 1000, "pause after {} failures in a row"),
+    "retries": (2, 0, 5, "{} retries of a 'not now'"),
+    "timeout_s": (300, 1, 3600, "{} s per request"),
+}
+DELIVERY_DEFAULTS = {name: spec[0] for name, spec in DELIVERY.items()}
+
+
+def resolve_delivery(given: dict | None, lot_id=None) -> dict:
+    """All four settings, with defaults filled in. Refuses unknown names and odd values."""
+    given = given or {}
+    where = f"Lot {lot_id}: " if lot_id is not None else ""
+    unknown = sorted(set(given) - set(DELIVERY))
+    if unknown:
+        raise NotAllowed(f"{where}delivery has no setting called {', '.join(map(str, unknown))}. "
+                         f"The settings are {', '.join(DELIVERY)}.")  # fmt: skip
+    out = {}
+    for name, (default, least, most, _) in DELIVERY.items():
+        value = given.get(name, default)
+        if type(value) is not int or not least <= value <= most:
+            raise NotAllowed(f"{where}delivery.{name} is a whole number from {least} to {most}.")
+        out[name] = value
+    return out
+
+
+def delivery_words(delivery: dict, only_changed: bool = False) -> list[str]:
+    return [DELIVERY[name][3].format(delivery[name]) for name in DELIVERY
+            if not only_changed or delivery[name] != DELIVERY_DEFAULTS[name]]  # fmt: skip
+
+
 def plan_hash(lots: list[dict], ceiling_usd) -> str:
     """Hash of everything an approval binds to. `lots`: lot_hash, allocation_usd,
     depends_on (lot hashes), hold_after."""
@@ -58,6 +91,7 @@ def plan_hash(lots: list[dict], ceiling_usd) -> str:
                     "depends_on": sorted(x.get("depends_on", [])),
                     "hold_after": bool(x.get("hold_after", False)),
                     "mode": x.get("mode", "sync"),
+                    "delivery": resolve_delivery(x.get("delivery")),
                 }
                 for x in lots
             ),
@@ -106,6 +140,7 @@ def create_plan(
         x.setdefault("mode", "sync")
         if x["mode"] not in estimate.MODE_SHARE:
             raise NotAllowed(f"Lot {x['lot_id']}: mode must be sync, flex or batch.")
+        x["delivery"] = resolve_delivery(x.get("delivery"), x["lot_id"])
         x["estimate"] = estimate.estimate_lot(conn, x["lot_id"], mode=x["mode"])
         if x.get("allocation_usd") is None:
             if not x["estimate"]["priced"]:
@@ -134,6 +169,7 @@ def create_plan(
                 "depends_on": [known[d] for d in x.get("depends_on", [])],
                 "hold_after": x.get("hold_after", False),
                 "mode": x["mode"],
+                "delivery": x["delivery"],
             }
             for x in lots
         ],
@@ -152,9 +188,10 @@ def create_plan(
     ).fetchone()[0]  # fmt: skip
     conn.cursor().executemany(
         "INSERT INTO plan_lot (plan_id, lot_id, allocation_usd, depends_on, hold_after, "
-        "estimate, mode) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        "estimate, mode, delivery) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
         [(plan_id, x["lot_id"], x["allocation_usd"], x.get("depends_on", []),
-          x.get("hold_after", False), json.dumps(x["estimate"]), x["mode"]) for x in lots],
+          x.get("hold_after", False), json.dumps(x["estimate"]), x["mode"],
+          json.dumps(x["delivery"])) for x in lots],
     )  # fmt: skip
     conn.commit()
     return plan_id
@@ -167,7 +204,7 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     rows = conn.execute(
         "SELECT l.id, l.content_hash, l.n_items, l.params, o.id, o.slug, o.kind, "
         "s.route_model_id, s.api_provider, s.inference_provider, pl.allocation_usd, "
-        "pl.hold_after, p.slug, p.label, p.registered_at, pl.estimate, pl.mode "
+        "pl.hold_after, p.slug, p.label, p.registered_at, pl.estimate, pl.mode, pl.delivery "
         'FROM plan_lot pl JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
         "JOIN setup s ON s.id = o.setup_id JOIN protocol p ON p.id = o.protocol_id "
         "WHERE pl.plan_id = %s ORDER BY o.slug, l.id",
@@ -175,7 +212,7 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     ).fetchall()
     keys = ("lot_id", "lot_hash", "n_items", "params", "order_id", "order", "kind", "model",
             "api_provider", "inference_provider", "allocation_usd", "hold_after", "protocol",
-            "label", "registered_at", "estimate", "mode")  # fmt: skip
+            "label", "registered_at", "estimate", "mode", "delivery")  # fmt: skip
     return [dict(zip(keys, row, strict=True)) for row in rows]
 
 
@@ -185,7 +222,7 @@ def shared_name(names: list[str]) -> tuple[str, str]:
         return "", ""
     prefix = os.path.commonprefix(names)
     prefix = prefix[: max(prefix.rfind("-"), prefix.rfind("_")) + 1]
-    rest = [n[len(prefix):] for n in names]
+    rest = [n[len(prefix) :] for n in names]
     suffix = os.path.commonprefix([r[::-1] for r in rest])[::-1]
     cut = min((i for i in (suffix.find("-"), suffix.find("_")) if i >= 0), default=len(suffix))
     suffix = suffix[cut:]
@@ -205,14 +242,18 @@ def _fact(value, label: str | None = None, role: str = "plain", note: str | None
 def _lot_row(x: dict, prefix: str = "", suffix: str = "") -> dict:
     """A lot as one row: its distinguishing name, then model, route, size and money."""
     route = x["api_provider"] + (f" > {x['inference_provider']}" if x["inference_provider"] else "")
-    name = x["order"][len(prefix):len(x["order"]) - len(suffix)] or x["order"]
+    name = x["order"][len(prefix) : len(x["order"]) - len(suffix)] or x["order"]
     facts = [_fact(x["model"], role="id"), _fact(route, "via"),
              _fact(f"{x['n_items']:,} items"), _fact(_money(x["allocation_usd"]), role="money")]  # fmt: skip
     if x["mode"] != "sync":
         facts.append(_fact(x["mode"]))
     if x["hold_after"]:
         facts.append(_fact("hold after"))
-    return {"title": name[:80], "facts": facts}
+    for name in DELIVERY:  # only what differs from the default; the card's head has the rest
+        if x["delivery"][name] != DELIVERY_DEFAULTS[name]:
+            facts.append(_fact(DELIVERY[name][3].format(x["delivery"][name])[:80],
+                               note=f"default {DELIVERY_DEFAULTS[name]}"))  # fmt: skip
+    return {"title": name[:80], "facts": facts[:6]}
 
 
 def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> list[str]:
@@ -228,6 +269,10 @@ def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> lis
         if lot_id in before:
             if before[lot_id]["mode"] != x["mode"]:
                 lines.append(f"{x['order'][:40]}: sent as {before[lot_id]['mode']} -> {x['mode']}")
+            for name in DELIVERY:
+                was, now = before[lot_id]["delivery"][name], x["delivery"][name]
+                if was != now:
+                    lines.append(f"{x['order'][:40]}: {name} {was} -> {now}")
             if before[lot_id]["allocation_usd"] != x["allocation_usd"]:
                 lines.append(f"{x['order'][:40]}: allocation "
                              f"{_money(before[lot_id]['allocation_usd'])} -> "
@@ -308,6 +353,27 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
     if modes != ["sync"]:
         counts = ", ".join(f"{sum(1 for x in lots if x['mode'] == m)} {m}" for m in modes)
         head.append(_fact(counts, "Sent as", note="flex and batch assumed at half price"))
+    # How it is sent: always shown, and always says whether anything was changed.
+    changed = [x for x in lots if x["delivery"] != DELIVERY_DEFAULTS]
+    same = all(x["delivery"] == lots[0]["delivery"] for x in lots)
+    if not changed:
+        head.append(_fact(", ".join(delivery_words(DELIVERY_DEFAULTS))[:80], "Sending",
+                          note="belt's defaults"))  # fmt: skip
+    elif same:
+        differs = "; ".join(
+            f"{w} (default {DELIVERY_DEFAULTS[n]})"
+            for n, w in zip(
+                [n for n in DELIVERY if lots[0]["delivery"][n] != DELIVERY_DEFAULTS[n]],
+                delivery_words(lots[0]["delivery"], only_changed=True),
+                strict=True,
+            )
+        )
+        head.append(_fact(", ".join(delivery_words(lots[0]["delivery"]))[:80], "Sending",
+                          note=f"CHANGED: {differs}"[:120]))  # fmt: skip
+    else:
+        head.append(_fact(", ".join(delivery_words(DELIVERY_DEFAULTS))[:80], "Sending",
+                          note=f"CHANGED for {len(changed)} of {len(lots)} lots; "
+                               "marked on each lot"))  # fmt: skip
     answered = sum(e.get("already_answered", 0) for e in estimates)
     if answered:
         head.append(_fact(f"{answered:,} requests", "Already answered", note="not sent again"))
@@ -554,8 +620,11 @@ def request_registration(
     ]  # fmt: skip
     sections = [
         {"provenance": "computed", "title": "Registration", "facts": summary},
-        {"provenance": "computed", "title": "If ignored",
-         "text": "The protocol stays unregistered. Unanswered means no."},
+        {
+            "provenance": "computed",
+            "title": "If ignored",
+            "text": "The protocol stays unregistered. Unanswered means no.",
+        },
     ]
     if spec:
         # The full text goes under the card. The hash above covers it.
@@ -719,9 +788,7 @@ def expire_due(conn: psycopg.Connection, bot: Bot, now: datetime | None = None) 
 def cancel_plan(conn: psycopg.Connection, bot: Bot, plan_id: int, reason: str,
                 requester: dict | None = None) -> None:  # fmt: skip
     """Stop a plan. Agents may do this, and every cancel is posted where approvals are."""
-    row = conn.execute(
-        "SELECT status, content_hash FROM plan WHERE id = %s", (plan_id,)
-    ).fetchone()
+    row = conn.execute("SELECT status, content_hash FROM plan WHERE id = %s", (plan_id,)).fetchone()
     if row is None:
         raise NotAllowed(f"There is no plan {plan_id}.")
     if row[0] in ("cancelled", "denied", "expired", "superseded"):

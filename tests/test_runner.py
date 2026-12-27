@@ -65,9 +65,13 @@ def lot_of(conn, n=3, order="ratings", **kw):  # noqa: F811
                              kw.pop("items", items(n)), kw.pop("params", PARAMS))["lot_id"]  # fmt: skip
 
 
-def approve(conn, bot, lot_ids, allocation=1, ceiling=5):  # noqa: F811
+def approve(conn, bot, lot_ids, allocation=1, ceiling=5, **delivery):  # noqa: F811
+    delivery.setdefault("timeout_s", 1)
     plan_id = approvals.create_plan(
-        conn, "trial", [{"lot_id": i, "allocation_usd": allocation} for i in lot_ids], ceiling
+        conn,
+        "trial",
+        [{"lot_id": i, "allocation_usd": allocation, "delivery": delivery} for i in lot_ids],
+        ceiling,
     )
     request_id = approvals.request_approval(conn, bot, plan_id)
     approvals.handle_tap(conn, tap(request_id, bot.asks[-1]["content_hash"]))
@@ -75,7 +79,6 @@ def approve(conn, bot, lot_ids, allocation=1, ceiling=5):  # noqa: F811
 
 
 def go(server, lot_id, bot=None, **kw):
-    kw.setdefault("deadline_s", 1.0)
     kw.setdefault("backoff_s", 0.01)
     return runner.run_lot(lot_id, bot, runner.Settings(url=server.url, key=SECRET, **kw))
 
@@ -193,10 +196,10 @@ def test_a_non_answer_is_an_error_and_the_request_stays_open(conn, world, name):
 @pytest.mark.parametrize("scenario", sorted(REFUSALS))
 def test_broken_http_from_a_provider_is_an_error_not_a_hang(conn, world, scenario):  # noqa: F811
     lot_id = lot_of(conn, 1)
-    approve(conn, world, [lot_id])
+    approve(conn, world, [lot_id], retries=0)
     started = time.monotonic()
     with Hostile(scenario, good=provider_good) as server:
-        done = go(server, lot_id, retries=0)
+        done = go(server, lot_id)
     assert time.monotonic() - started < 4
     assert (done["ok"], done["error"], done["state"]) == (0, 1, "finished")
     status, error, cost, source = conn.execute(
@@ -265,10 +268,10 @@ def test_spending_stops_before_the_allocation_is_passed(conn, world):  # noqa: F
 
 def test_the_ceiling_holds_across_lots_even_after_an_overcharge(conn, world):  # noqa: F811
     a, b = lot_of(conn, 4, order="a"), lot_of(conn, 4, order="b")
-    approve(conn, world, [a, b], allocation="0.5", ceiling=1)
+    approve(conn, world, [a, b], allocation="0.5", ceiling=1, concurrency=1)
     dear = completion(usage={"prompt_tokens": 12, "completion_tokens": 16, "cost": 0.9})
     with serving(dear) as server:
-        first, second = go(server, a, concurrency=1), go(server, b, concurrency=1)
+        first, second = go(server, a), go(server, b)
         assert len(server.requests) == 1
     assert first["state"] == "stopped_allocation"
     assert (second["state"], second["requests_sent"]) == ("stopped_ceiling", 0)
@@ -276,9 +279,9 @@ def test_the_ceiling_holds_across_lots_even_after_an_overcharge(conn, world):  #
 
 def test_a_provider_that_overcharges_is_stopped_after_the_fact(conn, world):  # noqa: F811
     lot_id = lot_of(conn, 8)
-    approve(conn, world, [lot_id], allocation=1)
+    approve(conn, world, [lot_id], allocation=1, concurrency=2)
     with serving(completion(usage={"prompt_tokens": 1, "completion_tokens": 1, "cost": 50})) as s:
-        done = go(s, lot_id, concurrency=2)
+        done = go(s, lot_id)
         assert len(s.requests) <= 2  # only what was already in flight
     assert done["state"] == "stopped_allocation"
 
@@ -302,10 +305,10 @@ def test_money_set_aside_by_a_dead_run_is_released(conn, world):  # noqa: F811
 
 def test_failures_in_a_row_pause_the_plan_until_a_person_resumes(conn, world):  # noqa: F811
     lot_id = lot_of(conn, 9)
-    plan_id = approve(conn, world, [lot_id])
+    plan_id = approve(conn, world, [lot_id], concurrency=1)
     request_id, digest = world.asks[-1]["request_id"], world.asks[-1]["content_hash"]
     with Hostile("error_500_html", good=provider_good) as server:
-        done = go(server, lot_id, world, concurrency=1)
+        done = go(server, lot_id, world)
         assert len(server.requests) == 5 and done["state"] == "paused_failures"
         assert done["error"] == 5 and done["not_sent"] == 4
         assert count(conn, "SELECT status FROM plan WHERE id = %s", plan_id) == "paused"
@@ -324,16 +327,16 @@ def test_failures_in_a_row_pause_the_plan_until_a_person_resumes(conn, world):  
 
 def test_a_success_resets_the_count(conn, world):  # noqa: F811
     lot_id = lot_of(conn, 12)
-    approve(conn, world, [lot_id])
+    approve(conn, world, [lot_id], concurrency=1)
     pattern = lambda path, n: "ok" if n % 4 == 3 else "error_500_html"
     with Hostile(pattern, good=provider_good) as server:
-        done = go(server, lot_id, concurrency=1)
+        done = go(server, lot_id)
     assert (done["state"], done["ok"], done["error"]) == ("finished", 3, 9)
 
 
 def test_pause_all_stops_a_run_that_is_under_way(conn, world):  # noqa: F811
     lot_id = lot_of(conn, 6)
-    plan_id = approve(conn, world, [lot_id])
+    plan_id = approve(conn, world, [lot_id], concurrency=1)
     info = conn.info
 
     def pause_on_the_second(path, n):
@@ -346,7 +349,7 @@ def test_pause_all_stops_a_run_that_is_under_way(conn, world):  # noqa: F811
         return "ok"
 
     with Hostile(pause_on_the_second, good=provider_good) as server:
-        done = go(server, lot_id, concurrency=1)
+        done = go(server, lot_id)
         assert len(server.requests) == 2
     assert (done["state"], done["ok"], done["not_sent"]) == ("plan_paused", 2, 4)
 
@@ -406,7 +409,7 @@ def test_an_agent_can_submit_and_run_but_not_before_a_tap(conn, world):  # noqa:
     with Hostile("ok", good=provider_good) as server:
         app.dependency_overrides[api.get_bot] = lambda: world
         app.dependency_overrides[api.get_run_settings] = lambda: runner.Settings(
-            url=server.url, key=SECRET, deadline_s=1.0)  # fmt: skip
+            url=server.url, key=SECRET)  # fmt: skip
         try:
             http = TestClient(app)
             http.headers["Authorization"] = "Bearer " + clients.add(conn, "agent", True, "trial")
@@ -420,7 +423,9 @@ def test_an_agent_can_submit_and_run_but_not_before_a_tap(conn, world):  # noqa:
             assert server.requests == []
 
             plan = http.post("/plans", json={"project": "trial", "ceiling_usd": "1",
-                                             "lots": [{"lot_id": lot_id}]}).json()  # fmt: skip
+                                             "lots": [{"lot_id": lot_id, "delivery": {"timeout_s": 2}}]}).json()  # fmt: skip
+            assert plan["lots"][0]["delivery"] == {"concurrency": 4, "pause_after": 5,
+                                                   "retries": 2, "timeout_s": 2}  # fmt: skip
             assert Decimal(plan["lots"][0]["allocation_usd"]) > 0  # belt's own worst case
             asked = http.post(f"/plans/{plan['plan_id']}/request-approval").json()
             approvals.handle_tap(conn, {**tap(asked["request_id"], plan["content_hash"]),
@@ -437,3 +442,64 @@ def test_an_agent_can_submit_and_run_but_not_before_a_tap(conn, world):  # noqa:
                                             "params": PARAMS}).status_code == 403  # fmt: skip
         finally:
             app.dependency_overrides.clear()
+
+
+# ---- how a lot is sent is the plan's to say ------------------------------------------------
+
+
+def test_a_plan_states_how_it_is_sent_and_the_card_shows_it(conn, world):  # noqa: F811
+    from tests.test_approvals import flat
+
+    a, b = lot_of(conn, 2, order="a"), lot_of(conn, 2, order="b")
+    lots = [{"lot_id": a, "allocation_usd": 1}, {"lot_id": b, "allocation_usd": 1}]
+    plain = approvals.create_plan(conn, "trial", lots, 5)
+    assert approvals.create_plan(conn, "trial", [{**x, "delivery": {}} for x in lots], 5) == plain
+    spelled = [{**x, "delivery": dict(approvals.DELIVERY_DEFAULTS)} for x in lots]
+    assert approvals.create_plan(conn, "trial", spelled, 5) == plain  # written out or not: same
+    stored = conn.execute("SELECT DISTINCT delivery FROM plan_lot").fetchall()
+    assert stored == [(approvals.DELIVERY_DEFAULTS,)]  # nothing is left to the runner
+
+    approvals.request_approval(conn, world, plain)
+    head = flat(world.asks[-1]["sections"][0])
+    assert "Sending 4 at a time, pause after 5 failures in a row" in head
+    assert "belt's defaults" in head and "CHANGED" not in head
+
+    # A change is a different plan, and the card says what changed and from what.
+    faster = approvals.create_plan(
+        conn, "trial", [{**x, "delivery": {"concurrency": 16}} for x in lots], 5, supersedes=plain
+    )
+    assert faster != plain
+    approvals.request_approval(conn, world, faster)
+    card = world.asks[-1]
+    assert "CHANGED: 16 at a time (default 4)" in flat(card["sections"][0])
+    assert "concurrency 4 -> 16" in flat(card["sections"][1])
+    assert "16 at a time default 4" in flat(card["sections"][2])  # and on each lot
+
+    mixed = approvals.create_plan(
+        conn, "trial", [lots[0], {**lots[1], "delivery": {"pause_after": 1}}], 5, supersedes=faster
+    )
+    approvals.request_approval(conn, world, mixed)
+    assert "CHANGED for 1 of 2 lots" in flat(world.asks[-1]["sections"][0])
+
+
+@pytest.mark.parametrize(
+    "delivery",
+    [{"concurrency": 0}, {"concurrency": 1000}, {"concurrency": "4"}, {"concurrency": True},
+     {"retries": -1}, {"retries": 50}, {"pause_after": 0}, {"timeout_s": 0}, {"timeout_s": 1e9},
+     {"speed": "ludicrous"}, {"concurrency": None}],
+)  # fmt: skip
+def test_delivery_settings_out_of_range_are_refused(conn, world, delivery):  # noqa: F811
+    lot_id = lot_of(conn, 1)
+    with pytest.raises(approvals.NotAllowed, match="delivery"):
+        approvals.create_plan(
+            conn, "trial", [{"lot_id": lot_id, "allocation_usd": 1, "delivery": delivery}], 5
+        )
+
+
+def test_the_runner_sends_the_way_the_plan_says(conn, world):  # noqa: F811
+    lot_id = lot_of(conn, 6)
+    approve(conn, world, [lot_id], pause_after=2, retries=1, concurrency=1)
+    with Hostile("error_503_retry_after", good=provider_good) as server:
+        done = go(server, lot_id)
+        assert len(server.requests) == 4  # two requests, each tried twice, then the pause
+    assert (done["state"], done["error"], done["not_sent"]) == ("paused_failures", 2, 4)
