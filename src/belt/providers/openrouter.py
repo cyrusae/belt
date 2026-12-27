@@ -127,6 +127,11 @@ def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dic
                        + out["completion_tokens"] * price["completion_usd"])  # fmt: skip
 
     if body.get("error"):
+        # OpenRouter sends some refusals as a 200 with only an error in it (a rate limit
+        # upstream, for one). With no choices and no usage, nothing ran and nothing is owed.
+        code = body["error"].get("code") if isinstance(body["error"], dict) else None
+        if type(code) is int and 400 <= code < 600 and not usage and "choices" not in body:
+            out["refused"] = code
         return fail(f"error in the body of a successful answer: {str(body['error'])[:300]}")
     choices = body.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):

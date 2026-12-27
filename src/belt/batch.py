@@ -263,6 +263,7 @@ def _collect(conn, run_id, s, ctx, base, headers, part, parts, todo) -> None:
         else:
             tries[request_id] = {**openrouter.read(body, ctx["setup"], ctx["price"], "batch"),
                                  "raw": item}  # fmt: skip
+            tries[request_id].pop("refused", None)
 
     if total is not None:
         # One figure for the whole batch: share it by tokens, or evenly if none are counted.
