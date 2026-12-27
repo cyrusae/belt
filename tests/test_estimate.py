@@ -100,11 +100,11 @@ def test_an_allocation_left_out_defaults_to_belts_worst_case(conn, fresh_lot):  
     allocation, stored = conn.execute(
         "SELECT allocation_usd, estimate FROM plan_lot WHERE plan_id = %s", (plan_id,)
     ).fetchone()
-    assert allocation == Decimal("0.0009") and stored["price"]["origin"] == "test"
+    assert allocation == Decimal("0.01") and stored["price"]["origin"] == "test"
     bot = FakeBot()
     approvals.request_approval(conn, bot, plan_id, now=NOW)
     head = flat(bot.asks[0]["sections"][0])
-    assert "Worst case $0.00 belt's estimate, at full price\nExpected $0.00" in head
+    assert "Worst case $0.01 belt's estimate, at full price\nExpected $0.01" in head
 
 
 def test_mode_halves_the_expected_cost_but_not_the_worst_case(conn, fresh_lot):  # noqa: F811

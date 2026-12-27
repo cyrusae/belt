@@ -41,8 +41,17 @@ class NotAllowed(ValueError):
     """A request belt refuses. The message is written for the agent that made it."""
 
 
+CENT = Decimal("0.01")
+
+
+def up_to_cent(value) -> Decimal:
+    """Rounded up to the next whole cent. Any amount above nothing is at least a cent."""
+    return Decimal(str(value)).quantize(CENT, rounding="ROUND_CEILING")
+
+
 def _money(value) -> str:
-    return f"${Decimal(value):,.2f}"
+    """Money for a person to read: always rounded up, so nothing real ever shows as $0.00."""
+    return f"${up_to_cent(value):,.2f}"
 
 
 # How a lot is sent. A plan may leave any of these out; belt fills in the default, stores
@@ -151,6 +160,9 @@ def create_plan(
                     "for that lot yourself, or have a price recorded (belt.prices)."
                 )
             x["allocation_usd"] = x["estimate"]["worst_usd"]
+        # Budgets are whole cents, rounded up: what the card shows is what is enforced.
+        x["allocation_usd"] = up_to_cent(x["allocation_usd"])
+    ceiling_usd = up_to_cent(ceiling_usd)
     total = sum(Decimal(str(x["allocation_usd"])) for x in lots)
     if total > Decimal(str(ceiling_usd)):
         raise NotAllowed(

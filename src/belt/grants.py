@@ -34,6 +34,7 @@ from belt.approvals import (
     _outcome,
     _post,
     _requester_lines,
+    up_to_cent,
 )  # fmt: skip
 from belt.bot import Bot, BotError
 
@@ -50,9 +51,10 @@ def request_grant(conn: psycopg.Connection, bot: Bot, project: str, protocol: st
     now = now or datetime.now(UTC)
     ceiling = Decimal(str(ceiling_usd))
     per_lot = Decimal(str(per_lot_usd)) if per_lot_usd is not None else (ceiling / 10)
-    per_lot = per_lot.quantize(Decimal("0.0001"), rounding="ROUND_DOWN")
+    # Whole cents, rounded up, like every budget belt shows.
+    ceiling, per_lot = up_to_cent(ceiling), up_to_cent(per_lot)
     if ceiling <= 0 or per_lot <= 0:
-        raise NotAllowed("A grant's ceiling, and a tenth of it, must be at least $0.0001.")
+        raise NotAllowed("A grant's ceiling must be at least a cent.")
     if per_lot > ceiling:
         raise NotAllowed("The per-lot limit cannot be above the grant's ceiling.")
     if not SHORTEST <= lasts <= LONGEST:
@@ -86,7 +88,7 @@ def request_grant(conn: psycopg.Connection, bot: Bot, project: str, protocol: st
          expires_at, digest, json.dumps(requester or {}), note),
     ).fetchone()[0]  # fmt: skip
     request_id = f"g{grant_id}-{uuid.uuid4().hex[:12]}"
-    each = _money(per_lot) if per_lot >= Decimal("0.01") else f"${per_lot}"
+    each = _money(per_lot)
     facts = [
         _fact(project, "Project", "id"), _fact(protocol, "Protocol", "id", "scratch"),
         _fact(client, "For", "id", "the only token that may use it"),
