@@ -34,6 +34,7 @@ from belt.approvals import (
     _outcome,
     _post,
     _requester_lines,
+    _spent,
 )  # fmt: skip
 from belt.bot import Bot, BotError
 
@@ -217,7 +218,7 @@ def start_under(conn: psycopg.Connection, bot: Bot, plan_id: int, grant_id: int,
         "status": "started under grant", "tone": "good", "requester": [],
         "sections": [{"provenance": "computed", "title": "Plan", "facts": [
             _fact(f"{len(lots)}", "Lots"), _fact(_money(plan_ceiling), "Ceiling", "money"),
-            _fact(_money(left), "Left in the grant", "money"),
+            _fact(_spent(left), "Left in the grant", "money"),
             _fact(", ".join(x[0] for x in lots)[:80], "Named", "id"),
         ]}],
     }  # fmt: skip
