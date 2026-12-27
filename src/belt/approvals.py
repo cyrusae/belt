@@ -530,8 +530,8 @@ def request_approval(
     if supersedes_id:
         # Post the new version under the card it replaces, when that card is known.
         prior = conn.execute(
-            "SELECT message_id FROM approval_request WHERE plan_id = %s AND message_id IS NOT NULL "
-            "ORDER BY requested_at DESC LIMIT 1",
+            "SELECT message_id FROM approval_request WHERE plan_id = %s AND kind = 'plan' "
+            "AND message_id IS NOT NULL ORDER BY requested_at DESC LIMIT 1",
             (supersedes_id,),
         ).fetchone()
         if prior:
@@ -681,17 +681,24 @@ def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None)
 
     row = conn.execute(
         "SELECT kind, status, content_hash, plan_id, protocol_id, expires_at, numbers, "
-        "approver_name, decided_at FROM approval_request WHERE id = %s FOR UPDATE",
+        "approver_name, decided_at, trigger, lot_id FROM approval_request WHERE id = %s "
+        "FOR UPDATE",
         (request_id,),
     ).fetchone()
     if row is None:
         return done("unknown", _outcome("unknown request", "warn",
                                         "belt has no record of this request.", []))  # fmt: skip
-    kind, status, digest, plan_id, protocol_id, expires_at, numbers, approver_name, _ = row
+    kind, status, digest, plan_id, protocol_id, expires_at, numbers, approver_name = row[:8]
     # Exactly the prefix the buttons carry. Anything shorter would match any content.
     if tap["hash_prefix"] != digest[:HASH_PREFIX]:
         return done("stale", _outcome("stale card", "warn",
                                       "This card shows older content. Nothing was changed.", []))  # fmt: skip
+
+    if kind == "pause":  # belt stopped something and asked; see checkpoints.py
+        from belt import checkpoints
+
+        return done(*checkpoints.handle_tap(
+            conn, tap, (status, row[9], plan_id, row[10], approver_name), now))  # fmt: skip
 
     if status == "pending" and expires_at is not None and expires_at <= now:
         _decide(conn, request_id, "expired", None, None, now)
@@ -718,7 +725,8 @@ def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None)
         current = conn.execute("SELECT status FROM plan WHERE id = %s", (plan_id,)).fetchone()[0]
         want = "paused" if action == "pause_all" else "approved"
         if current in ("approved", "paused"):
-            conn.execute("UPDATE plan SET status = %s WHERE id = %s", (want, plan_id))
+            conn.execute("UPDATE plan SET status = %s, pause_note = NULL WHERE id = %s",
+                         (want, plan_id))  # fmt: skip
             shown = "paused" if want == "paused" else "approved"
             detail = ("No new requests are sent. Requests already in flight finish."
                       if want == "paused" else "Runs may start again.")  # fmt: skip
@@ -829,11 +837,37 @@ def lot_spend(conn: psycopg.Connection, lot_id: int, plan_id: int) -> Decimal:
     return Decimal(str(value))
 
 
+def start_refusal(conn, plan_id: int, lot_id: int, plan_status: str, lot_state: str,
+                  pause_note: str | None) -> str | None:  # fmt: skip
+    """Why a lot under a live plan may not send right now, or None. Each of these is
+    undone only by a person's tap."""
+    from belt import checkpoints
+
+    if plan_status == "paused" and pause_note:
+        return (f"Plan {plan_id} is holding for a look: {pause_note} It continues when a "
+                "person taps Continue on that question.")  # fmt: skip
+    if plan_status != "approved":
+        return f"Plan {plan_id} is {plan_status}. It resumes when its Resume button is tapped."
+    if lot_state == "paused":
+        return (f"Lot {lot_id} is paused under plan {plan_id} after repeated failures. A person "
+                "decides whether it resumes; if no question is posted, ask for it again "
+                f"(POST /lots/{lot_id}/ask-again).")  # fmt: skip
+    if lot_state == "halted":
+        return (f"Lot {lot_id} was halted under plan {plan_id}. Sending it again needs a new "
+                "plan and a new approval.")  # fmt: skip
+    waiting = checkpoints.waiting_on(conn, plan_id, lot_id)
+    if waiting:
+        return (f"Lot {lot_id} waits for {len(waiting)} lot(s) in plan {plan_id} to seal first: "
+                f"{', '.join(waiting[:5])}. A lot seals when every item in it has an answer.")  # fmt: skip
+    return None
+
+
 def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[bool, str]:
     """May a run of this lot send requests now? The reason is written for an agent."""
     rows = conn.execute(
-        "SELECT p.id, p.status, pl.allocation_usd, p.ceiling_usd FROM plan_lot pl "
-        "JOIN plan p ON p.id = pl.plan_id WHERE pl.lot_id = %s ORDER BY p.id DESC",
+        "SELECT p.id, p.status, pl.allocation_usd, p.ceiling_usd, pl.state, p.pause_note "
+        "FROM plan_lot pl JOIN plan p ON p.id = pl.plan_id WHERE pl.lot_id = %s "
+        "ORDER BY p.id DESC",
         (lot_id,),
     ).fetchall()
     if not rows:
@@ -844,9 +878,10 @@ def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[b
         states = ", ".join(f"plan {r[0]} is {r[1]}" for r in rows[:3])
         return False, (f"No approved plan covers lot {lot_id} ({states}). Only a person can "
                        "approve a plan; the request is waiting or was refused.")  # fmt: skip
-    plan_id, status, allocation, ceiling = live[0]
-    if status == "paused":
-        return False, f"Plan {plan_id} is paused. It resumes when its Resume button is tapped."
+    plan_id, status, allocation, ceiling, lot_state, pause_note = live[0]
+    refusal = start_refusal(conn, plan_id, lot_id, status, lot_state, pause_note)
+    if refusal:
+        return False, refusal
     spent = lot_spend(conn, lot_id, plan_id)
     if spent + Decimal(str(next_cost_usd)) > allocation:
         return False, (

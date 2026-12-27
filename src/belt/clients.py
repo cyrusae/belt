@@ -1,7 +1,7 @@
 """Per-client tokens. belt stores a hash; the token itself is shown once, when made.
 
-    uv run python -m belt.clients add claude-code --write [--project grounding-gap]
-    uv run python -m belt.clients revoke claude-code
+uv run python -m belt.clients add claude-code --write [--project grounding-gap]
+uv run python -m belt.clients revoke claude-code
 """
 
 from __future__ import annotations

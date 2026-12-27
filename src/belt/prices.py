@@ -1,8 +1,8 @@
 """Token prices. belt keeps every price it has been told, with where it came from.
 
-    uv run python -m belt.prices fetch-openrouter
-    uv run python -m belt.prices set anthropic claude-haiku-5-5 --prompt 1.0 --completion 5.0
-                                            (US dollars per million tokens)
+uv run python -m belt.prices fetch-openrouter
+uv run python -m belt.prices set anthropic claude-haiku-5-5 --prompt 1.0 --completion 5.0
+                                        (US dollars per million tokens)
 """
 
 from __future__ import annotations

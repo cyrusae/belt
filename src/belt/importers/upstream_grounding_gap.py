@@ -189,7 +189,9 @@ class Upstream:
             stats["models"] += 1
 
             coded = []
-            for path in sorted((self.root / EXP / "coded_generations" / "exp1" / model).glob("*.csv")):
+            for path in sorted(
+                (self.root / EXP / "coded_generations" / "exp1" / model).glob("*.csv")
+            ):
                 m = re.search(r"_coded_with_(.+)_run_(\d+)\.csv$", path.name)
                 file_id = self.file(path)
                 for r in _rows(path):

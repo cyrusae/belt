@@ -64,8 +64,9 @@ def estimate_lot(conn: psycopg.Connection, lot_id: int, as_if_new: bool = False,
         "FROM lot_item li JOIN request q ON q.id = li.request_id WHERE li.lot_id = %s",
         (lot_id,),
     ).fetchall()
-    to_send = [(body, params) for _, body, params, answered in requests
-               if as_if_new or not answered]
+    to_send = [
+        (body, params) for _, body, params, answered in requests if as_if_new or not answered
+    ]
     limit_default = lot_params.get("max_tokens") or lot_params.get("max_completion_tokens")
     input_tokens = worst_output = 0
     for body, params in to_send:
