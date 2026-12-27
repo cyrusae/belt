@@ -390,6 +390,16 @@ def error_400_quoting_what_was_sent(sock, good):
     sock.sendall(http(good, "400 Bad Request"))
 
 
+@refusal
+def error_413(sock, good):
+    sock.sendall(http(b'{"error":"payload too large"}', "413 Payload Too Large"))
+
+
+@refusal
+def error_402(sock, good):
+    sock.sendall(http(b'{"error":{"message":"Insufficient credits"}}', "402 Payment Required"))
+
+
 SCENARIOS = {**ANSWERS, **REFUSALS}
 
 # ---- the server -----------------------------------------------------------------------------
@@ -530,6 +540,65 @@ PROVIDER_BAD: dict[str, dict | bytes] = {
 
 def provider_good(path: str) -> bytes:
     return json.dumps(completion()).encode()
+
+
+class BatchProvider:
+    """A stand-in for OpenRouter's Batch API. `answer(custom_id, body)` gives each
+    request's result line, or None to leave it out. `spoil` maps a path ending and a
+    request number to a scenario, as Hostile's `pick` does."""
+
+    def __init__(self, answer=None, polls_before_done: int = 1, cost=0.0003,
+                 final: str = "completed", spoil=None, max_requests: int | None = None):  # fmt: skip
+        self.answer = answer or (lambda cid, body: {"custom_id": cid, "response": {
+            "status_code": 200, "body": completion(service_tier="batch")}})  # fmt: skip
+        self.polls_before_done, self.cost, self.final = polls_before_done, cost, final
+        self.spoil, self.max_requests = spoil or (lambda path, n: None), max_requests
+        self.batches: dict[str, list[dict]] = {}
+        self.polls: dict[str, int] = {}
+        self.results: dict[str, list] = {}
+        self.server: Hostile | None = None
+
+    def serve(self) -> Hostile:
+        self.server = Hostile(self._pick, good=self._good)
+        return self.server
+
+    def _submitted(self) -> dict:
+        return json.loads(self.server.requests[-1][2])
+
+    def _pick(self, path: str, n: int) -> str:
+        spoiled = self.spoil(path, n)
+        if spoiled:
+            return spoiled
+        if path == "/batches" and self.max_requests is not None \
+                and len(self._submitted()["requests"]) > self.max_requests:  # fmt: skip
+            return "error_413"
+        return "ok"
+
+    def _good(self, path: str) -> bytes:
+        path, _, query = path.partition("?")
+        if path == "/batches":
+            sent = self._submitted()
+            if self.max_requests is not None and len(sent["requests"]) > self.max_requests:
+                return b"{}"  # refused as too large; no batch is made
+            batch_id = f"batch_{len(self.batches) + 1}"
+            self.batches[batch_id] = sent["requests"]
+            return json.dumps({"id": batch_id, "status": "validating"}).encode()
+        batch_id = path.split("/")[2]
+        if path.endswith("/results"):
+            if batch_id not in self.results:
+                made = [self.answer(r["custom_id"], r["body"]) for r in self.batches[batch_id]]
+                self.results[batch_id] = [x for x in made if x is not None]
+            lines = self.results[batch_id]
+            start = int(dict(q.split("=") for q in query.split("&")).get("cursor", 0))
+            page = lines[start : start + 2]  # small pages, so paging is exercised
+            more = start + 2 < len(lines)
+            return json.dumps({"data": page, "has_more": more,
+                               "next_cursor": str(start + 2) if more else None}).encode()  # fmt: skip
+        self.polls[batch_id] = self.polls.get(batch_id, 0) + 1
+        if self.polls[batch_id] <= self.polls_before_done:
+            return json.dumps({"id": batch_id, "status": "in_progress"}).encode()
+        usage = {} if self.cost is None else {"usage": {"cost": self.cost}}
+        return json.dumps({"id": batch_id, "status": self.final, **usage}).encode()
 
 
 class Hostile:

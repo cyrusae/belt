@@ -19,10 +19,11 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import api, approvals, db
+from belt import api, approvals, db, runner
 
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_000_000
+BATCH_CHECK_S = 300
 EXPIRY_CHECK_S = 60.0
 
 
@@ -43,13 +44,45 @@ async def _expiry_loop() -> None:
         await asyncio.sleep(EXPIRY_CHECK_S)
 
 
+def pick_up_batches() -> int:
+    """Start collecting any batch that is at the provider with nobody waiting on it, for
+    instance after belt was restarted. A lot already being collected refuses a second run."""
+    if not os.environ.get("OPENROUTER_API_KEY"):
+        return 0
+    with db.connect() as conn:
+        lots = runner.waiting_lots(conn)
+    for lot_id in lots:
+        api._runs.submit(_collect_quietly, lot_id)
+    return len(lots)
+
+
+def _collect_quietly(lot_id: int) -> None:
+    try:
+        runner.run_lot(lot_id, api._optional_bot())
+    except approvals.NotAllowed:
+        pass  # already being collected
+    except Exception:
+        log.exception("collecting the batch for lot %s failed", lot_id)
+
+
+async def _batch_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(pick_up_batches)
+        except Exception:
+            log.exception("looking for waiting batches failed")
+        await asyncio.sleep(BATCH_CHECK_S)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
     # Without a bot there is nothing to ask and so nothing to expire.
     task = None
     if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
         task = asyncio.create_task(_expiry_loop())
+    batches = asyncio.create_task(_batch_loop())
     yield
+    batches.cancel()
     if task:
         task.cancel()
 

@@ -894,7 +894,13 @@ def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[b
     if refusal:
         return False, refusal
     spent = lot_spend(conn, lot_id, plan_id)
-    if spent + Decimal(str(next_cost_usd)) > allocation:
+    # Money set aside for requests already sent (a batch at the provider, say) is as
+    # good as spent until the answers are in.
+    set_aside = conn.execute(
+        "SELECT COALESCE(sum(reserved_usd), 0) FROM run WHERE lot_id = %s AND plan_id = %s",
+        (lot_id, plan_id),
+    ).fetchone()[0]
+    if spent + set_aside + Decimal(str(next_cost_usd)) > allocation:
         return False, (
             f"Lot {lot_id} has spent {_money(spent)} of its {_money(allocation)} allocation in "
             f"plan {plan_id}; the next step would pass it. This needs a budget checkpoint: "
