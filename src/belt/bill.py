@@ -1,0 +1,84 @@
+"""Compare what belt recorded with what the provider says it charged.
+
+    uv run --env-file .env python -m belt.bill
+
+OpenRouter reports a key's total usage. belt's side is every try sent by its own runner
+through OpenRouter. The two should agree if the key is used by belt alone; belt's figure
+runs higher by whatever it recorded as an assumed worst case.
+"""
+
+from __future__ import annotations
+
+import os
+from decimal import Decimal
+
+import psycopg
+
+from belt import db
+from belt.outside import OutsideError, fetch_json
+from belt.providers import openrouter
+
+KEY_URL = "https://openrouter.ai/api/v1/key"
+
+
+def recorded(conn: psycopg.Connection) -> dict:
+    """belt's own sending through OpenRouter, by how each cost is known."""
+    rows = conn.execute(
+        "SELECT COALESCE(x.cost_source, '(none)'), count(*), COALESCE(sum(x.cost_usd::numeric), 0) "
+        "FROM response x JOIN run u ON u.id = x.run_id JOIN request q ON q.id = x.request_id "
+        "JOIN setup s ON s.id = q.setup_id WHERE u.plan_id IS NOT NULL "
+        "AND s.api_provider = 'openrouter' GROUP BY 1 ORDER BY 3 DESC"
+    ).fetchall()
+    by = {source: {"tries": n, "usd": Decimal(usd)} for source, n, usd in rows}
+    total = sum((v["usd"] for v in by.values()), Decimal(0))
+    assumed = sum((v["usd"] for k, v in by.items() if k.startswith("assumed")), Decimal(0))
+    return {"by_source": by, "total": total, "assumed": assumed}
+
+
+def compare(conn: psycopg.Connection, key: str, url: str = KEY_URL, transport=None) -> dict:
+    try:
+        answer = fetch_json("GET", url, deadline_s=30, transport=transport,
+                            headers={"Authorization": f"Bearer {key}"})  # fmt: skip
+    except OutsideError as error:
+        raise RuntimeError(f"OpenRouter's key report {error}".replace(key, "[key]")) from None
+    data = answer.get("data")
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if isinstance(usage, bool) or not isinstance(usage, (int, float)) or usage < 0:
+        raise RuntimeError("OpenRouter's key report has no usable usage figure.")
+    mine, billed = recorded(conn), Decimal(str(usage))
+    low, high = mine["total"] - mine["assumed"], mine["total"]
+    limit = data.get("limit")
+    return {
+        "billed_usd": billed,
+        "recorded_usd": high,
+        "of_which_assumed_usd": mine["assumed"],
+        # The bill should fall between what belt knows was charged and that plus its
+        # assumptions. A hair of slack covers rounding in the report.
+        "agrees": low - Decimal("0.000001") <= billed <= high + Decimal("0.000001"),
+        "key_limit_usd": None if limit is None else Decimal(str(limit)),
+        "by_source": mine["by_source"],
+    }
+
+
+def main() -> int:
+    key = os.environ.get(openrouter.KEY_ENV)
+    if not key:
+        print(f"{openrouter.KEY_ENV} is not set.")
+        return 2
+    with db.connect() as conn:
+        result = compare(conn, key)
+    print(f"OpenRouter says this key has used  ${result['billed_usd']:.6f}")
+    print(f"belt recorded                      ${result['recorded_usd']:.6f}")
+    if result["of_which_assumed_usd"]:
+        print(f"  of which assumed, not reported   ${result['of_which_assumed_usd']:.6f}")
+    for source, v in result["by_source"].items():
+        print(f"  {v['tries']:>7,} tries  ${v['usd']:.6f}  {source}")
+    if result["key_limit_usd"] is not None:
+        print(f"The key's limit is ${result['key_limit_usd']:.2f}.")
+    print("They agree." if result["agrees"] else
+          "They DO NOT agree. Either the key is used outside belt, or belt missed something.")  # fmt: skip
+    return 0 if result["agrees"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
