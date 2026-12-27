@@ -33,7 +33,7 @@ def template_pattern(text: str) -> re.Pattern:
     """A regex matching any rendering of `text`; a repeated placeholder must repeat its value."""
     seen, out, pos = set(), [], 0
     for m in PLACEHOLDER.finditer(text):
-        out.append(re.escape(text[pos:m.start()]))
+        out.append(re.escape(text[pos : m.start()]))
         name = m.group(1)
         out.append(f"(?P={name})" if name in seen else f"(?P<{name}>.+?)")
         seen.add(name)
@@ -71,7 +71,7 @@ def skeleton(texts: list[str]) -> list:
             out.append(lines[0])
             continue
         prefix = os.path.commonprefix(lines)
-        suffix = os.path.commonprefix([x[len(prefix):][::-1] for x in lines])[::-1]
+        suffix = os.path.commonprefix([x[len(prefix) :][::-1] for x in lines])[::-1]
         out.append({"start": prefix, "end": suffix})
     return out
 
@@ -114,7 +114,9 @@ def recover_templates(conn: psycopg.Connection, project: str, prompts: Path | No
                 if all(pat.fullmatch(t.strip()) for t in texts)]  # fmt: skip
         if fits:
             name, text = fits[0]
-            tid = template_id(name, {"text": text, "blanks": sorted(set(PLACEHOLDER.findall(text)))})
+            tid = template_id(
+                name, {"text": text, "blanks": sorted(set(PLACEHOLDER.findall(text)))}
+            )
             stats["orders_matched_to_a_file"] += 1
             stats["orders_matching_several_files"] += len(fits) > 1
         else:
@@ -185,8 +187,11 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--project", required=True)
     p.add_argument("--prompts", type=Path, help="folder of template files with {placeholders}")
-    p.add_argument("--models-reviewed", metavar="NOTE",
-                   help="mark the proposed model identities as reviewed, with this note")
+    p.add_argument(
+        "--models-reviewed",
+        metavar="NOTE",
+        help="mark the proposed model identities as reviewed, with this note",
+    )
     args = p.parse_args(argv)
     with db.connect() as conn:
         db.migrate(conn)

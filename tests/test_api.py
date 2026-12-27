@@ -14,7 +14,8 @@ from tests.test_linkers import repo  # noqa: F401
 def http(conn, lots, monkeypatch):  # noqa: F811
     info = conn.info
     monkeypatch.setenv(
-        "BELT_DSN", f"postgresql://{info.user}:{info.password}@{info.host}:{info.port}/{info.dbname}"
+        "BELT_DSN",
+        f"postgresql://{info.user}:{info.password}@{info.host}:{info.port}/{info.dbname}",
     )
     monkeypatch.setenv("BELT_TAP_TOKEN", "from-the-bot")
     bot = FakeBot()

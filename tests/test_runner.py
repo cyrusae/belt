@@ -303,26 +303,156 @@ def test_money_set_aside_by_a_dead_run_is_released(conn, world):  # noqa: F811
 # ---- trouble --------------------------------------------------------------------------------
 
 
-def test_failures_in_a_row_pause_the_plan_until_a_person_resumes(conn, world):  # noqa: F811
-    lot_id = lot_of(conn, 9)
-    plan_id = approve(conn, world, [lot_id], concurrency=1)
-    request_id, digest = world.asks[-1]["request_id"], world.asks[-1]["content_hash"]
+def pause_tap(conn, bot, action):  # noqa: F811
+    ask = bot.asks[-1]
+    return approvals.handle_tap(conn, tap(ask["request_id"], ask["content_hash"], action))
+
+
+def test_failures_in_a_row_pause_the_lot_and_ask_a_person(conn, world):  # noqa: F811
+    lot_id, other = lot_of(conn, 9), lot_of(conn, 2, order="other")
+    plan_id = approve(conn, world, [lot_id, other], concurrency=1)
     with Hostile("error_500_html", good=provider_good) as server:
         done = go(server, lot_id, world)
         assert len(server.requests) == 5 and done["state"] == "paused_failures"
         assert done["error"] == 5 and done["not_sent"] == 4
-        assert count(conn, "SELECT status FROM plan WHERE id = %s", plan_id) == "paused"
-        with pytest.raises(approvals.NotAllowed, match="Resume"):
+        with pytest.raises(approvals.NotAllowed, match="paused under plan"):
             go(server, lot_id)  # an agent cannot simply start it again
-    update = world.statuses[-1][1]
-    assert update["status"] == "paused by belt" and "500" in update["detail"]
-    assert [b["action"] for b in update["buttons"]] == ["resume"]
-    assert "paused by belt" in world.notices[-1]["title"]
-
-    assert approvals.handle_tap(conn, tap(request_id, digest, "resume"))["status"] == "approved"
+    # The plan carries on; only this lot waits.
+    assert count(conn, "SELECT status FROM plan WHERE id = %s", plan_id) == "approved"
+    ask = world.asks[-1]
+    assert ask["title"] == "Lot paused: ratings" and "500" in ask["sections"][1]["text"]
+    assert [b["action"] for b in ask["buttons"]] == ["resume", "keep_paused", "halt"]
+    assert ask["why"][0]["provenance"] == "ratified" and "pause after 5" in ask["why"][0]["text"]
+    assert "expires_at" not in ask  # it waits; silence does not resume anything
     with Hostile("ok", good=provider_good) as server:
+        assert go(server, other)["ok"] == 2
+
+        kept = pause_tap(conn, world, "keep_paused")
+        assert kept["status"] == "still stopped" and len(kept["buttons"]) == 3
+        assert pause_tap(conn, world, "approve")["status"] == "waiting"  # not an answer here
+        with pytest.raises(approvals.NotAllowed, match="paused under plan"):
+            go(server, lot_id)
+
+        assert pause_tap(conn, world, "resume")["status"] == "resumed"
+        assert (
+            pause_tap(conn, world, "halt")["status"] == "carried on"
+        )  # too late: already answered
         done = go(server, lot_id, world)
-    assert (done["ok"], done["state"], done["status"]) == (9, "finished", "completed")
+    # Two of the nine were answered meanwhile by the other lot, which asks the same things.
+    assert (done["ok"] + done["cached"], done["state"], done["sealed"]) == (9, "finished", True)
+
+
+def test_halting_a_lot_ends_it_under_that_plan_only(conn, world):  # noqa: F811
+    lot_id = lot_of(conn, 3)
+    approve(conn, world, [lot_id], concurrency=1, pause_after=1)
+    with Hostile("error_500_html", good=provider_good) as server:
+        go(server, lot_id, world)
+    assert pause_tap(conn, world, "halt")["status"] == "halted"
+    with Hostile("ok", good=provider_good) as server:
+        with pytest.raises(approvals.NotAllowed, match="was halted"):
+            go(server, lot_id)
+        assert not approvals.may_start(conn, lot_id)[0]
+        approve(conn, world, [lot_id], ceiling=6)  # a new plan, a new approval
+        assert go(server, lot_id)["ok"] == 3
+
+
+def test_a_pause_with_no_bot_can_be_asked_about_again(conn, world):  # noqa: F811
+    from belt import checkpoints
+
+    lot_id = lot_of(conn, 3)
+    approve(conn, world, [lot_id], concurrency=1, pause_after=1)
+    asks = len(world.asks)
+    with Hostile("error_500_html", good=provider_good) as server:
+        go(server, lot_id, None)  # no bot to ask through
+    assert len(world.asks) == asks
+    assert count(conn, "SELECT state FROM plan_lot WHERE lot_id = %s", lot_id) == "paused"
+    checkpoints.ask_again(conn, world, lot_id)
+    assert world.asks[-1]["title"] == "Lot paused: ratings"
+    with pytest.raises(approvals.NotAllowed, match="already posted"):
+        checkpoints.ask_again(conn, world, lot_id)
+    assert pause_tap(conn, world, "resume")["status"] == "resumed"
+    with pytest.raises(approvals.NotAllowed, match="not stopped"):
+        checkpoints.ask_again(conn, world, lot_id)
+
+
+# ---- seals, dependencies and holds ----------------------------------------------------------
+
+
+def plan_with(conn, bot, lots):  # noqa: F811
+    for x in lots:
+        x.setdefault("allocation_usd", 1)
+        x.setdefault("delivery", {"timeout_s": 1, "concurrency": 1})
+    plan_id = approvals.create_plan(conn, "trial", lots, 5)
+    request_id = approvals.request_approval(conn, bot, plan_id)
+    approvals.handle_tap(conn, tap(request_id, bot.asks[-1]["content_hash"]))
+    return plan_id
+
+
+def test_a_lot_seals_when_complete_and_dependents_wait_for_it(conn, world):  # noqa: F811
+    first, second = lot_of(conn, 3, order="generate"), lot_of(conn, 2, order="code")
+    plan_with(conn, world, [{"lot_id": first}, {"lot_id": second, "depends_on": [first]}])
+    with Hostile(lambda path, n: "error_500_html" if n == 0 else "ok", good=provider_good) as s:
+        with pytest.raises(approvals.NotAllowed, match="waits for 1 lot.*generate"):
+            go(s, second)
+        partly = go(s, first)
+        assert (partly["ok"], partly["error"], partly["sealed"]) == (2, 1, False)
+        with pytest.raises(approvals.NotAllowed, match="waits for"):
+            go(s, second)  # incomplete is not sealed
+        assert "seals when every item" in approvals.may_start(conn, second)[1]
+        rest = go(s, first)
+        assert (rest["ok"], rest["cached"], rest["sealed"]) == (1, 2, True)
+        assert go(s, first)["sealed"] is False  # sealed once
+        assert go(s, second)["sealed"]
+    sealed_at, by = conn.execute(
+        "SELECT sealed_at, sealed_run_id FROM lot WHERE id = %s", (first,)
+    ).fetchone()
+    assert sealed_at is not None and by == rest["run_id"]
+
+
+def test_a_hold_stops_the_plan_for_a_look_until_someone_continues(conn, world):  # noqa: F811
+    first, second = lot_of(conn, 2, order="pilot-lot"), lot_of(conn, 2, order="main-lot")
+    plan_id = plan_with(conn, world, [{"lot_id": first, "hold_after": True}, {"lot_id": second}])
+    with Hostile("ok", good=provider_good) as server:
+        done = go(server, first, world)
+        assert done["sealed"] and done["holding"]
+        ask = world.asks[-1]
+        assert ask["title"] == f"Plan {plan_id} holding: pilot-lot sealed"
+        assert [b["label"] for b in ask["buttons"]] == [
+            "Continue the plan", "Keep holding", "Stop the plan here"]  # fmt: skip
+        with pytest.raises(approvals.NotAllowed, match="holding for a look"):
+            go(server, second)
+        assert pause_tap(conn, world, "keep_paused")["status"] == "still stopped"
+        with pytest.raises(approvals.NotAllowed, match="holding for a look"):
+            go(server, second)
+        assert pause_tap(conn, world, "resume")["status"] == "continuing"
+        assert go(server, second)["sealed"]
+        assert len(world.asks) == world.asks.index(ask) + 1  # the hold is asked about once
+
+
+def test_stopping_at_a_hold_cancels_the_rest(conn, world):  # noqa: F811
+    first, second = lot_of(conn, 2, order="pilot-lot"), lot_of(conn, 2, order="main-lot")
+    plan_id = plan_with(conn, world, [{"lot_id": first, "hold_after": True}, {"lot_id": second}])
+    with Hostile("ok", good=provider_good) as server:
+        go(server, first, world)
+        assert pause_tap(conn, world, "halt")["status"] == "stopped here"
+        with pytest.raises(approvals.NotAllowed, match="No approved plan"):
+            go(server, second)
+        assert len(server.requests) == 2
+    assert count(conn, "SELECT status FROM plan WHERE id = %s", plan_id) == "cancelled"
+    assert count(conn, "SELECT count(*) FROM response WHERE status = 'ok'") == 2  # kept
+
+
+def test_a_stale_or_forged_tap_on_a_pause_question_does_nothing(conn, world):  # noqa: F811
+    lot_id = lot_of(conn, 3)
+    approve(conn, world, [lot_id], concurrency=1, pause_after=1)
+    with Hostile("error_500_html", good=provider_good) as server:
+        go(server, lot_id, world)
+    ask, plan_card = world.asks[-1], world.asks[-2]
+    wrong = approvals.handle_tap(conn, tap(ask["request_id"], plan_card["content_hash"], "resume"))
+    assert wrong["status"] == "stale card"
+    # The plan card's own buttons do not answer the lot's question.
+    approvals.handle_tap(conn, tap(plan_card["request_id"], plan_card["content_hash"], "resume"))
+    assert count(conn, "SELECT state FROM plan_lot WHERE lot_id = %s", lot_id) == "paused"
 
 
 def test_a_success_resets_the_count(conn, world):  # noqa: F811

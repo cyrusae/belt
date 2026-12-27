@@ -31,8 +31,8 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import db, prices
-from belt.approvals import RESUME, NotAllowed, _money
+from belt import checkpoints, db, prices
+from belt.approvals import NotAllowed, start_refusal
 from belt.bot import Bot, BotError
 from belt.outside import OutsideError, fetch_json
 from belt.providers import openrouter
@@ -119,8 +119,8 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
 
 def _covering_plan(conn: psycopg.Connection, lot_id: int):
     return conn.execute(
-        "SELECT p.id, p.status, pl.allocation_usd, p.ceiling_usd, pl.mode, pl.delivery "
-        "FROM plan_lot pl "
+        "SELECT p.id, p.status, pl.allocation_usd, p.ceiling_usd, pl.mode, pl.delivery, "
+        "pl.state, p.pause_note, pl.hold_after FROM plan_lot pl "
         "JOIN plan p ON p.id = pl.plan_id WHERE pl.lot_id = %s "
         "AND p.status IN ('approved', 'paused') ORDER BY p.id DESC LIMIT 1",
         (lot_id,),
@@ -251,11 +251,10 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     if plan is None:
         raise NotAllowed(f"No approved plan covers lot {lot_id}. Create a plan that lists it "
                          "and request approval; only a person can approve.")  # fmt: skip
-    plan_id, status, _, _, mode, delivery = plan
-    if status != "approved":
-        raise NotAllowed(
-            f"Plan {plan_id} is {status}. It resumes when its Resume button is tapped."
-        )
+    plan_id, status, _, _, mode, delivery, lot_state, pause_note, hold_after = plan
+    refusal = start_refusal(conn, plan_id, lot_id, status, lot_state, pause_note)
+    if refusal:
+        raise NotAllowed(refusal)
     if mode != "sync":
         raise NotAllowed(f"Plan {plan_id} sends lot {lot_id} by {mode}; only sync is built.")
     if setup["api_provider"] != "openrouter":
@@ -288,7 +287,8 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     ).fetchone()[0]
     conn.commit()
     return run_id, {"plan_id": plan_id, "setup": setup, "lot_params": lot_params,
-                    "price": price, "key": key, "limit": limit, "delivery": delivery}  # fmt: skip
+                    "price": price, "key": key, "limit": limit, "delivery": delivery,
+                    "hold_after": hold_after}  # fmt: skip
 
 
 def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx: dict) -> dict:
@@ -361,10 +361,8 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
     complete = left == 0 and not counts.get("error")
     note = None
     if stop == "paused_failures":
-        note = (f"{failures_in_a_row} requests in a row failed, so belt paused plan {plan_id}. "
+        note = (f"{failures_in_a_row} requests in a row failed, so belt paused this lot. "
                 f"The last failure: {last_error}")[:900]  # fmt: skip
-        conn.execute("UPDATE plan SET status = 'paused' WHERE id = %s AND status = 'approved'",
-                     (plan_id,))  # fmt: skip
     elif stop:
         note = STOPPED.get(stop, f"The plan is {stop.removeprefix('plan_')}.")
     conn.execute(
@@ -373,49 +371,47 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
         (stop or "finished", "completed" if complete else "incomplete", float(cost), note, run_id),
     )
     conn.commit()
+    sealed = complete and checkpoints.seal_if_complete(conn, lot_id, run_id)
     summary = {"run_id": run_id, "lot_id": lot_id, "plan_id": plan_id,
                "state": stop or "finished", "status": "completed" if complete else "incomplete",
                "items": len(project_wide), "ok": counts.get("ok", 0),
                "error": counts.get("error", 0), "cached": counts.get("cached", 0),
-               "not_sent": left, "requests_sent": sent, "cost_usd": str(cost), "note": note}  # fmt: skip
-    if bot is not None and stop in ("paused_failures", "stopped_allocation", "stopped_ceiling"):
-        _tell(conn, bot, summary)
+               "not_sent": left, "requests_sent": sent, "cost_usd": str(cost), "note": note,
+               "sealed": sealed}  # fmt: skip
+    slug = conn.execute(
+        'SELECT o.slug FROM lot l JOIN "order" o ON o.id = l.order_id WHERE l.id = %s', (lot_id,)
+    ).fetchone()[0]
+    facts = checkpoints.run_facts(summary, slug)
+    if stop == "paused_failures":
+        # The lot stops and a person is asked. The rest of the plan carries on.
+        checkpoints.stop_and_ask(conn, bot, plan_id, lot_id, "failures", note, facts)
+    elif stop in ("stopped_allocation", "stopped_ceiling"):
+        _tell(conn, bot, summary, facts)
+    if sealed and ctx["hold_after"]:
+        held = (f"Lot {slug} sealed with all {len(project_wide):,} items answered. "
+                f"Plan {plan_id} said to stop here for a look.")  # fmt: skip
+        checkpoints.stop_and_ask(conn, bot, plan_id, lot_id, "hold_point", held, facts)
+        summary["holding"] = True
     return summary
 
 
-def _tell(conn: psycopg.Connection, bot: Bot, summary: dict) -> None:
-    """Say on the plan's card that the run stopped. Best effort: the database is the record."""
+def _tell(conn: psycopg.Connection, bot: Bot | None, summary: dict, facts: list[dict]) -> None:
+    """Say under the plan's card that a run stopped at its limit. Best effort: the database
+    is the record."""
+    if bot is None:
+        return
     card = conn.execute(
-        "SELECT id, content_hash, channel_id, message_id FROM approval_request "
-        "WHERE plan_id = %s AND message_id IS NOT NULL ORDER BY requested_at DESC LIMIT 1",
+        "SELECT content_hash, message_id FROM approval_request WHERE plan_id = %s "
+        "AND kind = 'plan' AND message_id IS NOT NULL ORDER BY requested_at DESC LIMIT 1",
         (summary["plan_id"],),
     ).fetchone()
-    paused = summary["state"] == "paused_failures"
     try:
-        if card and paused:
-            bot.put_status(card[3], {
-                "channel_id": card[2], "request_id": card[0], "content_hash": card[1],
-                "status": "paused by belt", "tone": "warn", "detail": summary["note"][:300],
-                "buttons": [RESUME]})  # fmt: skip
-        slug = conn.execute(
-            'SELECT o.slug FROM lot l JOIN "order" o ON o.id = l.order_id WHERE l.id = %s',
-            (summary["lot_id"],),
-        ).fetchone()[0]
-        facts = [
-            {"label": "Lot", "value": slug[:80], "role": "id"},
-            {"label": "Answered", "value": f"{summary['ok'] + summary['cached']:,} of "
-                                           f"{summary['items']:,}", "role": "plain"},
-            {"label": "Failed", "value": f"{summary['error']:,}", "role": "plain"},
-            {"label": "Not sent", "value": f"{summary['not_sent']:,}", "role": "plain"},
-            {"label": "Spent in this run", "value": _money(summary["cost_usd"]), "role": "money"},
-        ]  # fmt: skip
         bot.post_notice({
-            **({"reply_to": card[3]} if card else {}),
+            **({"reply_to": card[1]} if card else {}),
             "request_id": f"r{summary['run_id']}-{uuid.uuid4().hex[:12]}",
-            "content_hash": card[1] if card else uuid.uuid4().hex * 2,
-            "title": (f"Plan {summary['plan_id']} paused by belt" if paused
-                      else f"Run {summary['run_id']} stopped at its limit"),
-            "status": "paused" if paused else "stopped", "tone": "warn", "requester": [],
+            "content_hash": card[0] if card else uuid.uuid4().hex * 2,
+            "title": f"Run {summary['run_id']} stopped at its limit",
+            "status": "stopped", "tone": "warn", "requester": [],
             "sections": [{"provenance": "computed", "title": "Run", "facts": facts},
                          {"provenance": "computed", "title": "Why it stopped",
                           "text": summary["note"][:900]}],

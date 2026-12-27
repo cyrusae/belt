@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import approvals, clients, db, estimate, runner, submit
+from belt import approvals, checkpoints, clients, db, estimate, runner, submit
 from belt.bot import Bot, BotError, HttpBot
 
 router = APIRouter()
@@ -126,7 +126,8 @@ def get_plan(plan_id: int, conn: Conn, client: Reader) -> dict:
         (plan_id,),
     ).fetchone()
     lots = conn.execute(
-        'SELECT pl.lot_id, o.slug, pl.allocation_usd, pl.hold_after, pl.delivery FROM plan_lot pl '
+        "SELECT pl.lot_id, o.slug, pl.allocation_usd, pl.hold_after, pl.delivery, pl.state, "
+        "pl.depends_on, l.sealed_at FROM plan_lot pl "
         'JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
         "WHERE pl.plan_id = %s ORDER BY o.slug",
         (plan_id,),
@@ -141,8 +142,9 @@ def get_plan(plan_id: int, conn: Conn, client: Reader) -> dict:
         "hash_prefix": digest[: approvals.HASH_PREFIX], "ceiling_usd": str(ceiling),
         "supersedes": supersedes,
         "lots": [{"lot_id": a, "order": b, "allocation_usd": str(c), "hold_after": d,
-                  "delivery": e, "spent_usd": str(approvals.lot_spend(conn, a, plan_id))}
-                 for a, b, c, d, e in lots],
+                  "delivery": e, "state": f, "depends_on": g, "sealed_at": h,
+                  "spent_usd": str(approvals.lot_spend(conn, a, plan_id))}
+                 for a, b, c, d, e, f, g, h in lots],
         "requests": [{"request_id": a, "status": b, "requested_at": c, "decided_at": d,
                       "expires_at": e} for a, b, c, d, e in requests],
     }  # fmt: skip
@@ -345,3 +347,19 @@ def get_run(run_id: int, conn: Conn, client: Reader) -> dict:
             "ok": counts.get("ok", 0), "error": counts.get("error", 0),
             "cached": counts.get("cached", 0), "spent_usd": f"{Decimal(str(spent)):.6f}",
             "set_aside_usd": str(row[7])}  # fmt: skip
+
+
+@router.post("/lots/{lot_id}/ask-again", status_code=202)
+def ask_again(lot_id: int, conn: Conn, client: Writer,
+              bot: Annotated[Bot, Depends(get_bot)]) -> dict:  # fmt: skip
+    """For a lot that belt stopped when the question could not be posted (the bot was
+    down). This posts the question; it answers nothing."""
+    _scope(client, _lot_project(conn, lot_id))
+    try:
+        request_id = checkpoints.ask_again(conn, bot, lot_id)
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(409, str(refusal)) from refusal
+    except BotError as error:
+        raise HTTPException(502, f"The question was not posted: {error}") from error
+    return {"request_id": request_id, "status": "pending",
+            "note": "Posted. A person decides."}  # fmt: skip
