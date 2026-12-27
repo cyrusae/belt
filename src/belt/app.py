@@ -14,12 +14,15 @@ from importlib.metadata import version
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from belt import api, approvals, db
 
 log = logging.getLogger(__name__)
+MAX_BODY_BYTES = 1_000_000
 EXPIRY_CHECK_S = 60.0
 
 
@@ -55,6 +58,56 @@ app = FastAPI(title="belt", version=version("belt"), lifespan=lifespan)
 app.include_router(api.router)
 
 
+class BodyLimit:
+    """Refuse a request body over MAX_BODY_BYTES before any route reads it. Plans and taps
+    are a few kilobytes; nothing belt accepts is large."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        declared = dict(scope["headers"]).get(b"content-length", b"0")
+        body, more = b"", True
+        too_big = declared.isdigit() and int(declared) > MAX_BODY_BYTES
+        while more and not too_big:
+            message = await receive()
+            if message["type"] != "http.request":
+                return None  # the client went away
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            too_big = len(body) > MAX_BODY_BYTES
+        if too_big:
+            await send({"type": "http.response.start", "status": 413,
+                        "headers": [(b"content-type", b"application/json")]})  # fmt: skip
+            await send({"type": "http.response.body",
+                        "body": b'{"detail":"Request body too large."}'})  # fmt: skip
+            return None
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return await self.inner(scope, replay, send)
+
+
+app.add_middleware(BodyLimit)
+
+
+@app.exception_handler(RequestValidationError)
+async def _refuse_without_echo(_, error: RequestValidationError) -> JSONResponse:
+    """Say which field was wrong and why, without sending the value back: the value is
+    whatever the sender chose, and it may be huge or not even encodable."""
+    problems = [{"where": ".".join(str(x) for x in e["loc"]), "problem": e["msg"]}
+                for e in error.errors()[:20]]  # fmt: skip
+    return JSONResponse({"detail": problems}, status_code=422)
+
+
 @app.get("/healthz")
 def healthz() -> dict[str, str]:
     """Liveness and readiness probe target."""
@@ -67,17 +120,18 @@ def root() -> dict[str, str]:
 
 
 class Tap(BaseModel):
-    """What the approval bot sends when a button is tapped (rtfc's contract)."""
+    """What the approval bot sends when a button is tapped (rtfc's contract). The patterns
+    are rtfc's own; a tap that does not fit them did not come from a card belt posted."""
 
-    caller: str
-    request_id: str
-    hash_prefix: str
-    action: str
-    user_id: str
-    user_name: str | None = None
+    caller: str = Field(max_length=40)
+    request_id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,40}$")
+    hash_prefix: str = Field(pattern=rf"^[0-9a-f]{{{approvals.HASH_PREFIX}}}$")
+    action: str = Field(pattern=r"^[a-z0-9_]{1,24}$")
+    user_id: str = Field(pattern=r"^[0-9]{1,20}$")
+    user_name: str | None = Field(default=None, max_length=100, pattern=r"^[^\x00]*$")
     tapped_at: datetime
-    channel_id: str | None = None
-    message_id: str | None = None
+    channel_id: str | None = Field(default=None, pattern=r"^[0-9]{1,20}$")
+    message_id: str | None = Field(default=None, pattern=r"^[0-9]{1,20}$")
 
 
 _bearer = HTTPBearer(auto_error=False)
@@ -98,5 +152,7 @@ def _from_bot(
 @app.post("/approvals/taps", dependencies=[Depends(_from_bot)])
 def approvals_tap(tap: Tap) -> dict:
     """Apply a tap and answer with what the card should now show."""
+    if tap.caller != os.environ.get("BELT_CALLER_NAME", "belt"):
+        raise HTTPException(403, "This tap is addressed to another caller.")
     with db.connect() as conn:
         return approvals.handle_tap(conn, tap.model_dump())

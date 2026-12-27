@@ -457,7 +457,7 @@ def request_approval(
         try:
             bot.preview_ask(ask)
         except BotError as error:
-            if "422" in str(error):
+            if error.status == 422:
                 ask, overflow, numbers = build_plan_card(
                     conn, plan_id, request_id, expires_at, summarise=True
                 )
@@ -619,7 +619,8 @@ def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None)
         return done("unknown", _outcome("unknown request", "warn",
                                         "belt has no record of this request.", []))  # fmt: skip
     kind, status, digest, plan_id, protocol_id, expires_at, numbers, approver_name, _ = row
-    if not digest.startswith(tap["hash_prefix"]):
+    # Exactly the prefix the buttons carry. Anything shorter would match any content.
+    if tap["hash_prefix"] != digest[:HASH_PREFIX]:
         return done("stale", _outcome("stale card", "warn",
                                       "This card shows older content. Nothing was changed.", []))  # fmt: skip
 

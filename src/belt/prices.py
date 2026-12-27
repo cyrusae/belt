@@ -10,12 +10,17 @@ from __future__ import annotations
 import argparse
 from decimal import Decimal
 
-import httpx2 as httpx
 import psycopg
 
 from belt import db
+from belt.outside import OutsideError, fetch_json
 
 OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"
+DEADLINE_S = 30.0
+MAX_LIST_BYTES = 20_000_000
+# One cent a token is $10,000 per million, far above anything sold. A price above it is
+# a mistake in the listing, and a wrong price makes every estimate wrong.
+MAX_USD_PER_TOKEN = Decimal("0.01")
 
 
 def record(conn: psycopg.Connection, api_provider: str, route_model_id: str, prompt_usd,
@@ -44,21 +49,50 @@ def lookup(conn: psycopg.Connection, api_provider: str, route_model_id: str,
                     strict=True))  # fmt: skip
 
 
-def fetch_openrouter(conn: psycopg.Connection, transport=None) -> int:
-    """Read OpenRouter's public model list and record each model's price. No key needed."""
-    with httpx.Client(transport=transport, timeout=30) as client:
-        response = client.get(OPENROUTER_MODELS)
-        response.raise_for_status()
+class PriceListError(RuntimeError):
+    """The price list could not be read. Nothing was recorded."""
+
+
+def _price(value) -> Decimal | None:
+    """A per-token price, or None if it is not one. A listing is someone else's data:
+    "NaN", "Infinity", -1 for "varies" and a misplaced decimal point all turn up."""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    if isinstance(value, str) and len(value) > 40:
+        return None
+    try:
+        price = Decimal(str(value))
+    except ArithmeticError:
+        return None
+    if not price.is_finite() or not 0 <= price <= MAX_USD_PER_TOKEN:
+        return None
+    return price
+
+
+def fetch_openrouter(conn: psycopg.Connection, transport=None, url: str = OPENROUTER_MODELS) -> int:
+    """Read OpenRouter's public model list and record each model's price. No key needed.
+    Rows that are not a model with a believable price are skipped; an unreadable list
+    records nothing."""
+    try:
+        listing = fetch_json("GET", url, deadline_s=DEADLINE_S, transport=transport,
+                             max_bytes=MAX_LIST_BYTES)  # fmt: skip
+    except OutsideError as error:
+        raise PriceListError(f"OpenRouter's price list {error}") from error
+    rows = listing.get("data")
+    if not isinstance(rows, list):
+        raise PriceListError("OpenRouter's price list has no list of models in it")
     n = 0
-    for row in response.json().get("data", []):
-        pricing = row.get("pricing") or {}
-        try:
-            prompt, completion = Decimal(pricing["prompt"]), Decimal(pricing["completion"])
-        except (KeyError, TypeError, ArithmeticError):
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("pricing"), dict):
             continue
-        if prompt < 0 or completion < 0:  # the listing uses -1 for "varies"
+        model_id = row.get("id")
+        if not isinstance(model_id, str) or not 0 < len(model_id) <= 200 or "\x00" in model_id:
             continue
-        record(conn, "openrouter", row["id"], prompt, completion, "openrouter listing")
+        prompt = _price(row["pricing"].get("prompt"))
+        completion = _price(row["pricing"].get("completion"))
+        if prompt is None or completion is None:
+            continue
+        record(conn, "openrouter", model_id, prompt, completion, "openrouter listing")
         n += 1
     conn.commit()
     return n

@@ -74,3 +74,13 @@ Tests and lint run locally:
 uv run pytest
 uv run ruff check .
 ```
+
+`tests/hostile.py` is a server that answers badly on purpose: cut-off bodies, HTML with a
+200, a megabyte of nulls, a body that arrives one byte at a time, a compressed bomb.
+Everything belt reads from another service is tested against it (`tests/test_hostile.py`),
+and all of it is read through `belt.outside.fetch_json`. To point a running belt at it:
+
+```sh
+uv run python -m tests.hostile --list
+uv run python -m tests.hostile --port 8666 --scenario drip_body
+```
