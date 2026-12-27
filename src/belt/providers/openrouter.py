@@ -155,7 +155,9 @@ def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dic
     if not _same_model(setup["route_model_id"], body.get("model")):
         return fail(f"answered by model {out['served_model']!r}, not {setup['route_model_id']!r}")
     pin = setup.get("inference_provider")
-    if pin and not _same_provider(pin, body.get("provider")):
+    if pin and mode == "batch" and body.get("provider") is None:
+        flags.append("provider_not_stated")  # the pin was sent with the batch itself
+    elif pin and not _same_provider(pin, body.get("provider")):
         return fail(f"served by {out['served_by']!r}, not the pinned provider {pin!r}")
 
     if out["finish_reason"] == "length":

@@ -18,6 +18,7 @@ What exists:
 - **Pausing and asking.** When a lot's requests keep failing, belt pauses that lot and asks a person: resume, keep paused, or halt.
 - **Grants** (`src/belt/grants.py`). A person can approve, in advance, a small amount of scratch work by one client for a limited time. Plans that fit start without a card of their own and are announced; the grant's card keeps a Revoke button.
 - **Flex sending.** A plan can send a lot on OpenRouter's cheaper tier. belt flags any answer not served on it and never changes tier by itself.
+- **Batch sending** (`src/belt/batch.py`) through OpenRouter's Batch API. All the money is set aside before the batch is submitted, the batch id is stored at once, and the provider's one cost for the batch is shared across the answers by token count. A batch already submitted cannot be recalled: pausing or cancelling stops nothing at the provider. If belt restarts while a batch is out, it picks the batch up again within five minutes.
 - **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
@@ -25,7 +26,6 @@ What exists:
 
 Not built yet:
 
-- Batch sending (a plan can name it; the runner refuses it).
 - Providers other than OpenRouter.
 - Recovery clauses and amendments.
 - Telemetry.

@@ -53,6 +53,9 @@ class Settings:
     they are what the approval covered."""
 
     backoff_s: float = BACKOFF_S
+    batch_poll_s: float = 60.0  # how often a submitted batch is asked about
+    batch_window: str = "24h"  # how long the provider may take
+    batch_http_s: float = 120.0  # for one call about a batch
     url: str = openrouter.URL
     key: str | None = None  # default: the environment
     account: str | None = None
@@ -182,7 +185,8 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work) -> bool:
     for lot_item_id in work.lot_item_ids:
         conn.execute(
             "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
-            "VALUES (%s, %s, %s, %s)",
+            "VALUES (%s, %s, %s, %s) ON CONFLICT (run_id, lot_item_id) DO UPDATE "
+            "SET outcome = EXCLUDED.outcome, response_id = EXCLUDED.response_id",
             (run_id, lot_item_id, "ok" if ok else "error", response_id),
         )
     conn.execute(
@@ -199,6 +203,7 @@ STOPPED = {
     "stopped_ceiling": "The next request could pass the plan's ceiling.",
     "plan_paused": "The plan was paused. Requests already sent were allowed to finish.",
     "plan_cancelled": "The plan was cancelled. Requests already sent were allowed to finish.",
+    "submit_refused": "The provider refused the batch. Nothing was sent.",
 }  # fmt: skip
 
 
@@ -224,15 +229,39 @@ def run_lot(lot_id: int, bot: Bot | None = None, settings: Settings | None = Non
             return _carry_out(conn, run_id, lot_id, bot, s, ctx)
         except BaseException as error:
             conn.rollback()
+            # A run with a batch at the provider keeps its state and its money set aside:
+            # the answers are still coming and can be collected by running the lot again.
             conn.execute(
                 "UPDATE run SET state = 'crashed', status = 'incomplete', ended_at = now(), "
-                "reserved_usd = 0, note = %s WHERE id = %s",
-                (f"belt failed: {type(error).__name__}: {error}"[:500], run_id),
+                "reserved_usd = 0 WHERE id = %s AND state <> 'submitted'",
+                (run_id,),
             )
+            conn.execute("UPDATE run SET note = %s WHERE id = %s",
+                         (f"belt failed: {type(error).__name__}: {error}"[:500], run_id))  # fmt: skip
             conn.commit()
             raise
     finally:
         conn.close()  # also gives up the lot's lock
+
+
+def _lock(conn: psycopg.Connection, lot_id: int) -> bool:
+    got = conn.execute("SELECT pg_try_advisory_lock(%s, %s)", (LOCK_SPACE, lot_id)).fetchone()[0]
+    conn.commit()
+    return got
+
+
+def _price(conn: psycopg.Connection, setup: dict, mode: str) -> dict | None:
+    """The price that bounds a request. OpenRouter lists batch prices under `<model>:batch`,
+    and they are not always the lower ones, so a batch is bounded by the higher of the two."""
+    price = prices.lookup(conn, "openrouter", setup["route_model_id"], setup["inference_provider"])
+    if price is None or mode != "batch":
+        return price
+    other = prices.lookup(conn, "openrouter", setup["route_model_id"] + ":batch",
+                          setup["inference_provider"])  # fmt: skip
+    if other is None:
+        return price
+    return {**price, "prompt_usd": max(price["prompt_usd"], other["prompt_usd"]),
+            "completion_usd": max(price["completion_usd"], other["completion_usd"])}  # fmt: skip
 
 
 def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dict]:
@@ -247,6 +276,25 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     lot_params = row[0]
     setup = dict(zip(("id", "route_model_id", "api_provider", "inference_provider", "precision",
                       "reasoning", "sampling"), row[1:], strict=True))  # fmt: skip
+    key = s.key or os.environ.get(openrouter.KEY_ENV)
+    waiting = conn.execute(
+        "SELECT u.id, u.plan_id, pl.delivery, pl.hold_after FROM run u JOIN plan_lot pl "
+        "ON pl.plan_id = u.plan_id AND pl.lot_id = u.lot_id WHERE u.lot_id = %s "
+        "AND u.state = 'submitted' ORDER BY u.id DESC LIMIT 1",
+        (lot_id,),
+    ).fetchone()
+    if waiting:
+        # A batch is at the provider. Collecting it sends nothing new, so it goes ahead
+        # whatever has happened to the plan since.
+        if not key:
+            raise NotAllowed(f"{openrouter.KEY_ENV} is not set where belt runs.")
+        if not _lock(conn, lot_id):
+            raise NotAllowed(f"Lot {lot_id} is already being run.")
+        price = _price(conn, setup, "batch")
+        return waiting[0], {"plan_id": waiting[1], "setup": setup, "lot_params": lot_params,
+                            "price": price, "key": key, "limit": lot_params.get("max_tokens") or 0,
+                            "delivery": waiting[2], "hold_after": waiting[3], "mode": "batch",
+                            "resume": True}  # fmt: skip
     plan = _covering_plan(conn, lot_id)
     if plan is None:
         raise NotAllowed(f"No approved plan covers lot {lot_id}. Create a plan that lists it "
@@ -255,9 +303,6 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     refusal = start_refusal(conn, plan_id, lot_id, status, lot_state, pause_note)
     if refusal:
         raise NotAllowed(refusal)
-    if mode not in ("sync", "flex"):
-        raise NotAllowed(f"Plan {plan_id} sends lot {lot_id} by {mode}; only sync and flex "
-                         "are built.")  # fmt: skip
     if setup["api_provider"] != "openrouter":
         raise NotAllowed(f"Lot {lot_id} goes through {setup['api_provider']}; only openrouter "
                          "can be sent so far.")  # fmt: skip
@@ -265,14 +310,13 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     if type(limit) is not int or limit <= 0:
         raise NotAllowed(f"Lot {lot_id} sets no max_tokens, so the cost of a request has no "
                          "bound. Imported lots cannot be re-sent as they are.")  # fmt: skip
-    price = prices.lookup(conn, "openrouter", setup["route_model_id"], setup["inference_provider"])
+    price = _price(conn, setup, mode)
     if price is None:
         raise NotAllowed(f"belt has no price for {setup['route_model_id']} on openrouter, so it "
                          "cannot bound what a request costs. Record one first.")  # fmt: skip
-    key = s.key or os.environ.get(openrouter.KEY_ENV)
     if not key:
         raise NotAllowed(f"{openrouter.KEY_ENV} is not set where belt runs.")
-    if not conn.execute("SELECT pg_try_advisory_lock(%s, %s)", (LOCK_SPACE, lot_id)).fetchone()[0]:
+    if not _lock(conn, lot_id):
         raise NotAllowed(f"Lot {lot_id} is already being run.")
     # Holding the lock means any other run of this lot marked as running is dead.
     conn.execute(
@@ -292,32 +336,11 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
                     "hold_after": hold_after, "mode": mode}  # fmt: skip
 
 
-def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx: dict) -> dict:
+def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) -> tuple:
+    """Send one request at a time, several at once. Returns why it stopped (or None), how
+    many were sent, and the run of failures it ended on."""
     plan_id, setup, price = ctx["plan_id"], ctx["setup"], ctx["price"]
     delivery = ctx["delivery"]
-    project_wide = conn.execute(
-        "SELECT li.id, q.id, q.body, q.seed, (SELECT max(r.id) FROM response r "
-        "WHERE r.request_id = q.id AND r.status = 'ok') FROM lot_item li "
-        "JOIN request q ON q.id = li.request_id WHERE li.lot_id = %s ORDER BY li.id",
-        (lot_id,),
-    ).fetchall()
-    todo: dict[int, _Work] = {}
-    cached = 0
-    for lot_item_id, request_id, body, seed, answered_by in project_wide:
-        if answered_by is not None:
-            conn.execute(
-                "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
-                "VALUES (%s, %s, 'cached', %s)",
-                (run_id, lot_item_id, answered_by),
-            )
-            cached += 1
-        elif request_id in todo:
-            todo[request_id].lot_item_ids.append(lot_item_id)
-        else:
-            todo[request_id] = _Work(request_id, body, seed, [lot_item_id],
-                                     openrouter.worst_cost(price, body, ctx["limit"]))  # fmt: skip
-    conn.commit()
-
     pending = list(todo.values())
     flying: dict[Future, _Work] = {}
     stop, failures_in_a_row, last_error, sent = None, 0, None, 0
@@ -351,6 +374,46 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
                     last_error = work.tries[-1].get("error")
                     if failures_in_a_row >= delivery["pause_after"] and not stop:
                         stop = "paused_failures"
+    return stop, sent, failures_in_a_row, last_error
+
+
+def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx: dict) -> dict:
+    plan_id, price = ctx["plan_id"], ctx["price"]
+    project_wide = conn.execute(
+        "SELECT li.id, q.id, q.body, q.seed, (SELECT max(r.id) FROM response r "
+        "WHERE r.request_id = q.id AND r.status = 'ok') FROM lot_item li "
+        "JOIN request q ON q.id = li.request_id WHERE li.lot_id = %s ORDER BY li.id",
+        (lot_id,),
+    ).fetchall()
+    todo: dict[int, _Work] = {}
+    cached = 0
+    for lot_item_id, request_id, body, seed, answered_by in project_wide:
+        if answered_by is not None:
+            conn.execute(
+                "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
+                "VALUES (%s, %s, 'cached', %s) ON CONFLICT DO NOTHING",
+                (run_id, lot_item_id, answered_by),
+            )
+            cached += 1
+        elif request_id in todo:
+            todo[request_id].lot_item_ids.append(lot_item_id)
+        else:
+            worst = openrouter.worst_cost(price, body, ctx["limit"]) if price else Decimal(0)
+            todo[request_id] = _Work(request_id, body, seed, [lot_item_id], worst)
+    conn.commit()
+
+    if ctx["mode"] == "batch":
+        from belt import batch
+
+        outcome = batch.carry_out(conn, run_id, lot_id, s, ctx, todo)
+        if isinstance(outcome, str):  # still at the provider; run the lot again to collect
+            return {"run_id": run_id, "lot_id": lot_id, "plan_id": plan_id, "state": "submitted",
+                    "status": "incomplete", "note": outcome}  # fmt: skip
+        stop, sent, batch_note = outcome
+        failures_in_a_row, last_error = 0, None
+    else:
+        stop, sent, failures_in_a_row, last_error = _sync(conn, run_id, lot_id, s, ctx, todo)
+        batch_note = None
 
     counts = dict(conn.execute(
         "SELECT outcome, count(*) FROM run_item WHERE run_id = %s GROUP BY outcome", (run_id,)
@@ -365,7 +428,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
         note = (f"{failures_in_a_row} requests in a row failed, so belt paused this lot. "
                 f"The last failure: {last_error}")[:900]  # fmt: skip
     elif stop:
-        note = STOPPED.get(stop, f"The plan is {stop.removeprefix('plan_')}.")
+        note = batch_note or STOPPED.get(stop, f"The plan is {stop.removeprefix('plan_')}.")
     conn.execute(
         "UPDATE run SET state = %s, status = %s, ended_at = now(), cost_usd = %s, "
         "reserved_usd = 0, note = %s WHERE id = %s",
@@ -419,6 +482,12 @@ def _tell(conn: psycopg.Connection, bot: Bot | None, summary: dict, facts: list[
         })  # fmt: skip
     except BotError as error:
         log.warning("could not post about run %s: %s", summary["run_id"], error)
+
+
+def waiting_lots(conn: psycopg.Connection) -> list[int]:
+    """Lots with a batch still at the provider."""
+    return [r[0] for r in conn.execute(
+        "SELECT DISTINCT lot_id FROM run WHERE state = 'submitted' ORDER BY 1")]  # fmt: skip
 
 
 def main(argv: list[str] | None = None) -> int:
