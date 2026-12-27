@@ -494,6 +494,7 @@ BAD_LOTS = {
     "asks for tools": {"params": {"max_tokens": 16, "tools": [{"type": "function"}]}},
     "names another model in params": {"params": {"max_tokens": 16, "model": "other/model"}},
     "unpins the provider": {"params": {"max_tokens": 16, "provider": {"allow_fallbacks": True}}},
+    "picks its own service tier": {"params": {"max_tokens": 16, "service_tier": "priority"}},
     "another api provider": {"setup": {**SETUP, "api_provider": "somewhere"}},
     "no items": {"items": []},
     "an item twice": {"items": items(1) * 2},
@@ -633,3 +634,33 @@ def test_the_runner_sends_the_way_the_plan_says(conn, world):  # noqa: F811
         done = go(server, lot_id)
         assert len(server.requests) == 4  # two requests, each tried twice, then the pause
     assert (done["state"], done["error"], done["not_sent"]) == ("paused_failures", 2, 4)
+
+
+# ---- flex -----------------------------------------------------------------------------------
+
+
+def test_flex_asks_for_the_cheap_tier_and_says_when_it_was_not_given(conn, world):  # noqa: F811
+    lot_id = lot_of(conn, 2)
+    plan_id = approvals.create_plan(
+        conn, "trial",
+        [{"lot_id": lot_id, "allocation_usd": 1, "mode": "flex",
+          "delivery": {"timeout_s": 1, "concurrency": 1}}], 5)  # fmt: skip
+    request_id = approvals.request_approval(conn, world, plan_id)
+    approvals.handle_tap(conn, tap(request_id, world.asks[-1]["content_hash"]))
+    bodies = iter([completion(service_tier="flex"), completion(service_tier="default")])
+    with Hostile("ok", good=lambda path: json.dumps(next(bodies)).encode()) as server:
+        assert go(server, lot_id)["ok"] == 2
+        assert all(json.loads(r[2])["service_tier"] == "flex" for r in server.requests)
+    rows = conn.execute("SELECT service_tier, extra->'flags' FROM response ORDER BY id").fetchall()
+    assert rows == [("flex", []), ("default", ["flex_not_honored"])]
+    assert count(conn, "SELECT mode FROM run") == "flex"
+
+
+def test_batch_is_still_refused(conn, world):  # noqa: F811
+    lot_id = lot_of(conn, 1)
+    plan_id = approvals.create_plan(
+        conn, "trial", [{"lot_id": lot_id, "allocation_usd": 1, "mode": "batch"}], 5)  # fmt: skip
+    request_id = approvals.request_approval(conn, world, plan_id)
+    approvals.handle_tap(conn, tap(request_id, world.asks[-1]["content_hash"]))
+    with pytest.raises(approvals.NotAllowed, match="only sync and flex"):
+        runner.run_lot(lot_id, None, runner.Settings(key=SECRET))

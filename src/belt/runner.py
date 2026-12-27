@@ -81,9 +81,9 @@ def _clean(value, secret: str):
 
 
 def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, key: str,
-          delivery: dict) -> None:  # fmt: skip
+          delivery: dict, mode: str = "sync") -> None:  # fmt: skip
     """Runs in a worker thread. Touches no database; fills in `work.tries`."""
-    payload = openrouter.build(setup, work.body, lot_params, work.seed)
+    payload = openrouter.build(setup, work.body, lot_params, work.seed, mode)
     for attempt in range(1, delivery["retries"] + 2):
         started = datetime.now(UTC)
         retry_after = None
@@ -103,7 +103,7 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
             again = error.status in NOT_NOW or not error.reached
             retry_after = getattr(error, "retry_after", None)
         else:
-            answer = openrouter.read(body, setup, price)
+            answer = openrouter.read(body, setup, price, mode)
             answer["raw"] = body
             if answer["cost_usd"] is None:
                 answer.update(cost_usd=work.worst, cost_source="assumed worst case: no usage")
@@ -255,8 +255,9 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     refusal = start_refusal(conn, plan_id, lot_id, status, lot_state, pause_note)
     if refusal:
         raise NotAllowed(refusal)
-    if mode != "sync":
-        raise NotAllowed(f"Plan {plan_id} sends lot {lot_id} by {mode}; only sync is built.")
+    if mode not in ("sync", "flex"):
+        raise NotAllowed(f"Plan {plan_id} sends lot {lot_id} by {mode}; only sync and flex "
+                         "are built.")  # fmt: skip
     if setup["api_provider"] != "openrouter":
         raise NotAllowed(f"Lot {lot_id} goes through {setup['api_provider']}; only openrouter "
                          "can be sent so far.")  # fmt: skip
@@ -282,13 +283,13 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     )
     run_id = conn.execute(
         "INSERT INTO run (lot_id, plan_id, mode, account, started_at, state) "
-        "VALUES (%s, %s, 'sync', %s, now(), 'running') RETURNING id",
-        (lot_id, plan_id, s.account),
+        "VALUES (%s, %s, %s, %s, now(), 'running') RETURNING id",
+        (lot_id, plan_id, mode, s.account),
     ).fetchone()[0]
     conn.commit()
     return run_id, {"plan_id": plan_id, "setup": setup, "lot_params": lot_params,
                     "price": price, "key": key, "limit": limit, "delivery": delivery,
-                    "hold_after": hold_after}  # fmt: skip
+                    "hold_after": hold_after, "mode": mode}  # fmt: skip
 
 
 def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx: dict) -> dict:
@@ -329,7 +330,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
                 work = pending.pop(0)
                 sent += 1
                 flying[pool.submit(_send, work, setup, ctx["lot_params"], price, s,
-                                   ctx["key"], delivery)] = work  # fmt: skip
+                                   ctx["key"], delivery, ctx["mode"])] = work  # fmt: skip
             if not flying:
                 break
             done, _ = wait(flying, return_when=FIRST_COMPLETED)

@@ -17,7 +17,7 @@ URL = "https://openrouter.ai/api/v1/chat/completions"
 KEY_ENV = "OPENROUTER_API_KEY"
 # Keys a lot may not set: belt reads one whole answer per request and runs no tools.
 NOT_SENDABLE = ("stream", "n", "tools", "tool_choice", "functions", "model", "messages",
-                "provider", "usage")  # fmt: skip
+                "provider", "usage", "service_tier")  # fmt: skip
 MAX_TOKENS_SANE = 10_000_000
 
 
@@ -25,8 +25,10 @@ def max_tokens(lot_params: dict, default: int) -> int:
     return int(lot_params.get("max_tokens") or lot_params.get("max_completion_tokens") or default)
 
 
-def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None) -> dict:
-    """The JSON to send. `setup` is the setup row as a dict."""
+def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None,
+          mode: str = "sync") -> dict:  # fmt: skip
+    """The JSON to send. `setup` is the setup row as a dict. `mode` flex asks for the
+    cheaper, slower tier; the answer says which tier actually served it."""
     payload = {**(setup.get("sampling") or {}), **lot_params}
     for key in NOT_SENDABLE:
         payload.pop(key, None)
@@ -42,6 +44,8 @@ def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None) -
         payload["reasoning"] = setup["reasoning"]
     if seed is not None:
         payload["seed"] = seed
+    if mode == "flex":
+        payload["service_tier"] = "flex"
     return payload
 
 
@@ -79,7 +83,7 @@ def _same_provider(pinned: str, served) -> bool:
     return squash(served) == squash(pinned)
 
 
-def read(body: dict, setup: dict, price: dict | None) -> dict:
+def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dict:
     """Turn a 2xx JSON body into the fields of a response row.
 
     `cost_usd` may come back None; the caller then assumes the worst case. `flags` lists
@@ -156,6 +160,9 @@ def read(body: dict, setup: dict, price: dict | None) -> dict:
 
     if out["finish_reason"] == "length":
         flags.append("truncated")
+    if mode == "flex" and out["service_tier"] != "flex":
+        # Asked for the cheap tier and did not get it: this one was billed at full price.
+        flags.append("flex_not_honored")
     if text is None or not text.strip():
         refusal = message.get("refusal")
         if isinstance(refusal, str) and refusal.strip():

@@ -2,6 +2,7 @@
 
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from belt import clients, reading
@@ -98,3 +99,29 @@ def test_reading_is_scoped_to_the_tokens_project(conn, world):  # noqa: F811
         assert http.get(path, headers=mine).status_code == 200, path
     assert http.get("/lots/999999/stats", headers=mine).status_code == 404
     assert http.get(f"/lots/{lot_id}/answers?limit=100000", headers=mine).status_code == 200
+
+
+def test_the_bill_check_compares_recorded_spend_with_the_providers_figure(conn, world):  # noqa: F811
+    from belt import bill
+
+    lot_id = lot_of(conn, 3)
+    approve(conn, world, [lot_id], concurrency=1, retries=0)
+    with Hostile(lambda path, n: "closes_in_the_body" if n == 2 else "ok",
+                 good=provider_good) as server:  # fmt: skip
+        go(server, lot_id)
+
+    def report(usage):
+        raw = json.dumps({"data": {"usage": usage, "limit": 5}}).encode()
+        return Hostile("ok", good=lambda path: raw)
+
+    with report(0.00004) as server:  # the lost answer was not billed
+        seen = bill.compare(conn, "k", server.url)
+        assert seen["agrees"] and str(seen["billed_usd"]) == "0.00004"
+        assert seen["of_which_assumed_usd"] > 0 and seen["recorded_usd"] > seen["billed_usd"]
+    with report(0.5) as server:  # the key was used somewhere else
+        assert not bill.compare(conn, "k", server.url)["agrees"]
+    with report(0.00001) as server:  # belt recorded more reported cost than was billed
+        assert not bill.compare(conn, "k", server.url)["agrees"]
+    for bad in ("free", -1, True, None):
+        with report(bad) as server, pytest.raises(RuntimeError, match="no usable usage"):
+            bill.compare(conn, "k", server.url)
