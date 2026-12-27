@@ -29,7 +29,7 @@ Not built yet:
 - Providers other than OpenRouter.
 - Recovery clauses and amendments.
 - Telemetry.
-- A working deployment: the manifests in `k8s/` do not yet give the service a database.
+- A production deployment. The dev copy runs on the cluster (`belt-dev`); production's database exists (cyrusae/infra `apps/belt`) and belt has not moved to it.
 
 The design lives in Notion under Homelab, "belt: design notes".
 
@@ -70,22 +70,35 @@ A plan may set, per lot, how it is sent. What it leaves out gets the default, an
 
 ## Development
 
-`skaffold dev` builds the image on the BuildKit pod on Babbage, pushes it to `registry.dawnfire.casa`, deploys it to the `belt-dev` namespace and forwards http://localhost:8000. It rebuilds and redeploys when anything the image is built from changes. Ctrl-C deletes what it deployed, namespace included (`--cleanup=false` keeps it).
+belt's dev copy runs on the homelab cluster in the `belt-dev` namespace, next to the dev copy of the approval bot (`rtfc-dev`). It has its own small database and knows itself to the bot as the caller `belt-dev`.
 
-One-time setup on the machine you run it from:
+Once, on the machine you deploy from:
 
 1. The `babbage` buildx builder and `docker login registry.dawnfire.casa`, as in cyrusae/infra `infrastructure/buildkit/README.md`.
 2. `brew install skaffold`.
 3. `kubectl config current-context` pointing at the homelab cluster. Skaffold deploys wherever kubectl points.
 
+Once, on the cluster (these are not Skaffold's, so they outlive it):
+
+```sh
+kubectl apply -f k8s/namespace.yaml -f k8s/dev-database.yaml   # namespace and a 5Gi Postgres 19
+# the two bot tokens and, to send anything, an OpenRouter key: see k8s/secret.example.yaml
+```
+
+The dev database holds test data only and has no backups. Deleting the `belt-dev` namespace deletes it.
+
 Then:
 
 ```sh
-skaffold dev                 # build, deploy, watch, forward :8000
-curl localhost:8000/healthz  # {"status":"ok"}
+skaffold dev                 # build, deploy, watch, forward :8000; Ctrl-C removes belt only
 skaffold run                 # build and deploy once, leave it running
-skaffold delete              # remove it
+skaffold delete              # remove belt; the namespace, database and secret stay
+curl localhost:8000/healthz  # {"status":"ok"}
 ```
+
+The schema is brought up to date each time the pod starts. To run a belt command against the dev database: `kubectl -n belt-dev exec deploy/belt -c belt -- python -m belt.clients add <name> --write`.
+
+rtfc's own `skaffold dev` also forwards to localhost:8000, so run only one of the two in the foreground, or change one port.
 
 The nodes pull from the registry with the credentials in `/etc/rancher/k3s/registries.yaml` (the `k3s_registry` Ansible role), so the manifests need no image pull secret.
 

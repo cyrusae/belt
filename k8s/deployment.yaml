@@ -24,10 +24,45 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # Bring the schema up to date before the service starts.
+        - name: migrate
+          image: registry.dawnfire.casa/belt
+          command: ["python", "-m", "belt.db"]
+          env:
+            - name: BELT_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: belt-db-app
+                  key: uri
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: belt
           # Skaffold replaces this with the tag it just built and pushed.
           image: registry.dawnfire.casa/belt
+          env:
+            - name: BELT_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: belt-db-app
+                  key: uri
+            # The dev bot, and the name it knows this belt by. Taps addressed to any
+            # other name are refused.
+            - name: BELT_BOT_URL
+              value: http://rtfc.rtfc-dev.svc:8000
+            - name: BELT_CALLER_NAME
+              value: belt-dev
+          # BELT_BOT_TOKEN, BELT_TAP_TOKEN and, to send anything, OPENROUTER_API_KEY.
+          # Made by hand (k8s/secret.example.yaml). Without it belt runs but cannot ask
+          # for approval, accept taps or send requests.
+          envFrom:
+            - secretRef:
+                name: belt-secrets
+                optional: true
           ports:
             - name: http
               containerPort: 8000
@@ -46,7 +81,7 @@ spec:
               cpu: 50m
               memory: 64Mi
             limits:
-              memory: 256Mi
+              memory: 512Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

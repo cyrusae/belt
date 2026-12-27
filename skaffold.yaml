@@ -1,5 +1,7 @@
 # Dev loop for belt: `skaffold dev` builds on Babbage, pushes to the in-cluster
 # registry, deploys to the belt-dev namespace and forwards localhost:8000.
+# The namespace, its database and its secret are made once by hand and are NOT
+# listed here, so Ctrl-C removes belt and leaves them (README.md, "Development").
 # Setup and day-to-day use: README.md, "Development".
 apiVersion: skaffold/v4beta14
 kind: Config
@@ -21,7 +23,6 @@ build:
             path: Dockerfile
 manifests:
   rawYaml:
-    - k8s/namespace.yaml
     - k8s/deployment.yaml
     - k8s/service.yaml
 deploy:
