@@ -681,7 +681,8 @@ def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None)
 
     row = conn.execute(
         "SELECT kind, status, content_hash, plan_id, protocol_id, expires_at, numbers, "
-        "approver_name, decided_at, trigger, lot_id FROM approval_request WHERE id = %s "
+        "approver_name, decided_at, trigger, lot_id, grant_id FROM approval_request "
+        "WHERE id = %s "
         "FOR UPDATE",
         (request_id,),
     ).fetchone()
@@ -699,6 +700,11 @@ def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None)
 
         return done(*checkpoints.handle_tap(
             conn, tap, (status, row[9], plan_id, row[10], approver_name), now))  # fmt: skip
+
+    if kind == "grant" and not (status == "pending" and expires_at <= now):
+        from belt import grants
+
+        return done(*grants.handle_tap(conn, tap, status, row[11], numbers, now))
 
     if status == "pending" and expires_at is not None and expires_at <= now:
         _decide(conn, request_id, "expired", None, None, now)
@@ -760,7 +766,12 @@ def _decide(conn, request_id, status, user_id, user_name, now, amount=None) -> N
 
 
 def _set_target(conn, kind, plan_id, protocol_id, status, numbers) -> None:
-    if kind == "plan":
+    if kind == "grant":  # only reached when the ask went unanswered
+        conn.execute(
+            "UPDATE spend_grant SET status = 'expired' WHERE status = 'pending' AND id IN "
+            "(SELECT grant_id FROM approval_request WHERE kind = 'grant' AND status = 'expired')"
+        )
+    elif kind == "plan":
         conn.execute("UPDATE plan SET status = %s WHERE id = %s", (status, plan_id))
     elif status == "approved":
         conn.execute(

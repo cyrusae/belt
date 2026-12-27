@@ -16,14 +16,17 @@ What exists:
 - **The runner** (`src/belt/runner.py`), the only code that spends money. Before each request it sets aside that request's worst-case cost; money spent plus money set aside never passes the lot's allocation or the plan's ceiling. Every try is stored.
 - **Seals, dependencies and holds** (`src/belt/checkpoints.py`). A lot seals when every item has an answer; a lot that depends on another waits for its seal; a lot marked "hold after" stops the plan for a look when it seals.
 - **Pausing and asking.** When a lot's requests keep failing, belt pauses that lot and asks a person: resume, keep paused, or halt.
+- **Grants** (`src/belt/grants.py`). A person can approve, in advance, a small amount of scratch work by one client for a limited time. Plans that fit start without a card of their own and are announced; the grant's card keeps a Revoke button.
+- **Flex sending.** A plan can send a lot on OpenRouter's cheaper tier. belt flags any answer not served on it and never changes tier by itself.
+- **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
 
 Not built yet:
 
-- Flex and batch sending (a plan can name them; the runner refuses them).
+- Batch sending (a plan can name it; the runner refuses it).
 - Providers other than OpenRouter.
-- Recovery clauses, amendments and grants.
+- Recovery clauses and amendments.
 - An MCP wrapper; agents use the HTTP routes.
 - Telemetry.
 - A working deployment: the manifests in `k8s/` do not yet give the service a database.
@@ -45,7 +48,8 @@ The design lives in Notion under Homelab, "belt: design notes".
 | `POST /lots` | Freeze a set of requests as a lot |
 | `GET /lots/{id}/estimate` | What the lot could cost |
 | `POST /plans` | Record a plan as a draft |
-| `POST /plans/{id}/request-approval` | Post the plan's card |
+| `POST /plans/{id}/request-approval` | Post the plan's card. With `?grant_id=`, start under a grant if the plan fits it |
+| `POST /grants`, `GET /grants/{id}` | Ask for a grant; see what is left of it |
 | `POST /plans/{id}/cancel` | Stop a plan; always announced |
 | `GET /plans/{id}`, `GET /approvals` | Where things stand |
 | `GET /lots/{id}/may-start` | Whether a run may send now, and why not |

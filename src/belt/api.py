@@ -10,6 +10,7 @@ import os
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as NotYet
+from datetime import timedelta
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -18,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import approvals, checkpoints, clients, db, estimate, reading, runner, submit
+from belt import approvals, checkpoints, clients, db, estimate, grants, reading, runner, submit
 from belt.bot import Bot, BotError, HttpBot
 
 router = APIRouter()
@@ -152,9 +153,20 @@ def get_plan(plan_id: int, conn: Conn, client: Reader) -> dict:
 
 @router.post("/plans/{plan_id}/request-approval", status_code=202)
 def request_approval(plan_id: int, conn: Conn, client: Writer,
-                     bot: Annotated[Bot, Depends(get_bot)]) -> dict:  # fmt: skip
-    """Post the plan's card. The answer comes later, from a person; poll GET /plans/{id}."""
+                     bot: Annotated[Bot, Depends(get_bot)],
+                     grant_id: int | None = None) -> dict:  # fmt: skip
+    """Post the plan's card. The answer comes later, from a person; poll GET /plans/{id}.
+
+    With `grant_id`, the plan starts at once if it fits that grant's terms, and is
+    announced. If it does not fit, this refuses and says which term; ask without it."""
     _scope(client, _plan_project(conn, plan_id))
+    if grant_id is not None:
+        try:
+            request_id = grants.start_under(conn, bot, plan_id, grant_id, client.name)
+        except approvals.NotAllowed as refusal:
+            raise HTTPException(409, str(refusal)) from refusal
+        return {"request_id": request_id, "status": "approved",
+                "note": f"Started under grant {grant_id}, as a person allowed in advance."}  # fmt: skip
     try:
         request_id = approvals.request_approval(conn, bot, plan_id)
     except approvals.NotAllowed as refusal:
@@ -420,3 +432,57 @@ def lot_repeats(lot_id: int, conn: Conn, client: Reader, examples: int = 5) -> d
     """How often the same request, answered more than once, got different answers."""
     _scope(client, _lot_project(conn, lot_id))
     return _read(reading.repeats, conn, lot_id, examples)
+
+
+# ---- grants --------------------------------------------------------------------------------
+
+
+class NewGrant(BaseModel):
+    project: str
+    protocol: str
+    ceiling_usd: Decimal = Field(gt=0)
+    lasts_minutes: int = Field(ge=5, le=7 * 24 * 60)
+    funding_source: str = Field(min_length=1, max_length=60)
+    note: str = Field(min_length=1, max_length=1500)
+    # Left out: a tenth of the ceiling.
+    per_lot_usd: Decimal | None = Field(default=None, gt=0)
+    per_lot_requests: int | None = Field(default=None, ge=1)
+    model: str | None = Field(default=None, max_length=120)
+
+
+@router.post("/grants", status_code=202)
+def request_grant(body: NewGrant, conn: Conn, client: Writer,
+                  bot: Annotated[Bot, Depends(get_bot)]) -> dict:  # fmt: skip
+    """Ask a person for a standing approval for small scratch work by this token. Nothing
+    is allowed until they tap."""
+    _scope(client, body.project)
+    requester = {"token": client.name, **({"model": body.model} if body.model else {})}
+    try:
+        grant_id = grants.request_grant(
+            conn,
+            bot,
+            body.project,
+            body.protocol,
+            body.ceiling_usd,
+            lasts=timedelta(minutes=body.lasts_minutes),
+            funding_source=body.funding_source,
+            note=body.note,
+            client=client.name,
+            per_lot_usd=body.per_lot_usd,
+            per_lot_requests=body.per_lot_requests,
+            requester=requester,
+        )
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(422, str(refusal)) from refusal
+    except BotError as error:
+        raise HTTPException(502, f"The card was not posted, so there is no grant: "
+                                 f"{error}") from error  # fmt: skip
+    return {"grant_id": grant_id, "status": "pending",
+            "note": "Sent. A person decides; unanswered means no."}  # fmt: skip
+
+
+@router.get("/grants/{grant_id}")
+def get_grant(grant_id: int, conn: Conn, client: Reader) -> dict:
+    found = _read(grants.show, conn, grant_id)
+    _scope(client, found["project"])
+    return found
