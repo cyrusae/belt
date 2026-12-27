@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import approvals, checkpoints, clients, db, estimate, runner, submit
+from belt import approvals, checkpoints, clients, db, estimate, reading, runner, submit
 from belt.bot import Bot, BotError, HttpBot
 
 router = APIRouter()
@@ -363,3 +363,60 @@ def ask_again(lot_id: int, conn: Conn, client: Writer,
         raise HTTPException(502, f"The question was not posted: {error}") from error
     return {"request_id": request_id, "status": "pending",
             "note": "Posted. A person decides."}  # fmt: skip
+
+
+# ---- looking -------------------------------------------------------------------------------
+
+
+def _read(fn, *args, **kw):
+    try:
+        return fn(*args, **kw)
+    except approvals.NotAllowed as missing:
+        raise HTTPException(404, str(missing)) from missing
+
+
+@router.get("/projects/{project}/orders")
+def list_orders(project: str, conn: Conn, client: Reader, kind: str | None = None,
+                contains: str | None = None, limit: int = 100, offset: int = 0) -> dict:  # fmt: skip
+    """A project's orders with their setups and lot ids. Start here to find a lot."""
+    _scope(client, project)
+    return _read(reading.orders, conn, project, kind, contains, limit, offset)
+
+
+@router.get("/projects/{project}/spend")
+def project_spend(project: str, conn: Conn, client: Reader) -> dict:
+    _scope(client, project)
+    return _read(reading.spend, conn, project)
+
+
+@router.get("/lots/{lot_id}")
+def get_lot(lot_id: int, conn: Conn, client: Reader) -> dict:
+    """What a lot is: its order, setup, size, seal and runs."""
+    _scope(client, _lot_project(conn, lot_id))
+    return _read(reading.lot, conn, lot_id)
+
+
+@router.get("/lots/{lot_id}/stats")
+def lot_stats(lot_id: int, conn: Conn, client: Reader) -> dict:
+    """Counts only. Look here before asking for answers."""
+    _scope(client, _lot_project(conn, lot_id))
+    return _read(reading.stats, conn, lot_id)
+
+
+@router.get("/lots/{lot_id}/answers")
+def lot_answers(lot_id: int, conn: Conn, client: Reader, limit: int = 20, offset: int = 0,
+                sample: bool = False, contains: str | None = None, flag: str | None = None,
+                unanswered: bool = False, full: bool = False, reasoning: bool = False) -> dict:  # fmt: skip
+    """Items with their answers, 20 at a time unless asked (200 at most). Long text is cut
+    unless full=true; reasoning is left out unless reasoning=true."""
+    _scope(client, _lot_project(conn, lot_id))
+    return _read(reading.answers, conn, lot_id, limit=limit, offset=offset, sample=sample,
+                 contains=contains, flag=flag, unanswered=unanswered, full=full,
+                 reasoning=reasoning)  # fmt: skip
+
+
+@router.get("/lots/{lot_id}/repeats")
+def lot_repeats(lot_id: int, conn: Conn, client: Reader, examples: int = 5) -> dict:
+    """How often the same request, answered more than once, got different answers."""
+    _scope(client, _lot_project(conn, lot_id))
+    return _read(reading.repeats, conn, lot_id, examples)
