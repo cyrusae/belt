@@ -160,9 +160,6 @@ def create_plan(
                     "for that lot yourself, or have a price recorded (belt.prices)."
                 )
             x["allocation_usd"] = x["estimate"]["worst_usd"]
-        # Budgets are whole cents, rounded up: what the card shows is what is enforced.
-        x["allocation_usd"] = up_to_cent(x["allocation_usd"])
-    ceiling_usd = up_to_cent(ceiling_usd)
     total = sum(Decimal(str(x["allocation_usd"])) for x in lots)
     if total > Decimal(str(ceiling_usd)):
         raise NotAllowed(
