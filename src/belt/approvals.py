@@ -755,7 +755,7 @@ def cancel_plan(conn: psycopg.Connection, bot: Bot, plan_id: int, reason: str,
 def lot_spend(conn: psycopg.Connection, lot_id: int, plan_id: int) -> Decimal:
     """What runs of this lot have cost under this plan."""
     value = conn.execute(
-        "SELECT COALESCE(sum(x.cost_usd), 0) FROM run r JOIN response x ON x.run_id = r.id "
+        "SELECT COALESCE(sum(x.cost_usd::numeric), 0) FROM run r JOIN response x ON x.run_id = r.id "
         "WHERE r.lot_id = %s AND r.plan_id = %s",
         (lot_id, plan_id),
     ).fetchone()[0]
@@ -788,7 +788,7 @@ def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[b
             "create a superseding plan with a larger allocation and request approval."
         )
     plan_spent = conn.execute(
-        "SELECT COALESCE(sum(x.cost_usd), 0) FROM run r JOIN response x ON x.run_id = r.id "
+        "SELECT COALESCE(sum(x.cost_usd::numeric), 0) FROM run r JOIN response x ON x.run_id = r.id "
         "WHERE r.plan_id = %s",
         (plan_id,),
     ).fetchone()[0]

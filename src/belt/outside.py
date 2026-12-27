@@ -30,9 +30,12 @@ class OutsideError(RuntimeError):
     sending the same request again is reasonable.
     """
 
-    def __init__(self, message: str, status: int | None = None, answered: bool = True):
+    def __init__(self, message: str, status: int | None = None, answered: bool = True,
+                 reached: bool = True):  # fmt: skip
         super().__init__(message)
         self.status, self.answered = status, answered
+        # False only when no connection was made, so the request cannot have been acted on.
+        self.reached = reached
 
 
 def shown(text: str, limit: int = SHOWN_CHARS) -> str:
@@ -102,7 +105,11 @@ def fetch_json(method: str, url: str, *, deadline_s: float, headers: dict | None
         raise OutsideError(f"no complete answer within {deadline_s:g} s", answered=False) from None
     except httpx.DecodingError as error:
         raise OutsideError(f"unreadable answer: {shown(repr(error))}") from None
-    except (httpx.HTTPError, httpx.InvalidURL) as error:
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol,
+            httpx.InvalidURL) as error:  # fmt: skip
+        raise OutsideError(f"unreachable: {shown(repr(error))}", answered=False,
+                           reached=False) from None  # fmt: skip
+    except httpx.HTTPError as error:
         raise OutsideError(f"unreachable: {shown(repr(error))}", answered=False) from None
 
     if status >= 400:

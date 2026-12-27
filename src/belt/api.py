@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as NotYet
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -16,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import approvals, clients, db, estimate
+from belt import approvals, clients, db, estimate, runner, submit
 from belt.bot import Bot, BotError, HttpBot
 
 router = APIRouter()
@@ -199,3 +201,144 @@ def estimate_lot(lot_id: int, conn: Conn, client: Reader,
         return estimate.estimate_lot(conn, lot_id, mode=mode)
     except ValueError as missing:
         raise HTTPException(404, str(missing)) from missing
+
+
+# ---- new work, and sending it ---------------------------------------------------------------
+
+
+class NewProtocol(BaseModel):
+    project: str
+    slug: str
+    spec: dict = {}
+    role: Literal["elicitation", "instrument"] = "elicitation"
+
+
+class Registration(BaseModel):
+    label: Literal["scratch", "pilot", "main"]
+    note: str | None = Field(default=None, max_length=1500)
+    model: str | None = Field(default=None, max_length=120)
+
+
+class NewLot(BaseModel):
+    project: str
+    protocol: str
+    order: str
+    setup: dict
+    items: list[dict] = Field(min_length=1)
+    params: dict = {}
+    kind: Literal["elicitation", "coding", "probe", "calibration"] = "elicitation"
+
+
+@router.post("/protocols", status_code=201)
+def draft_protocol(body: NewProtocol, conn: Conn, client: Writer) -> dict:
+    """Record a protocol as a draft. Nothing can be submitted under it until a person
+    registers it."""
+    _scope(client, body.project)
+    try:
+        protocol_id = submit.draft_protocol(conn, body.project, body.slug, body.spec, body.role)
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(422, str(refusal)) from refusal
+    return {"protocol_id": protocol_id, "label": "draft"}
+
+
+@router.post("/protocols/{protocol_id}/request-registration", status_code=202)
+def request_registration(protocol_id: int, body: Registration, conn: Conn, client: Writer,
+                         bot: Annotated[Bot, Depends(get_bot)]) -> dict:  # fmt: skip
+    row = conn.execute(
+        "SELECT j.slug FROM protocol p JOIN project j ON j.id = p.project_id WHERE p.id = %s",
+        (protocol_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, f"There is no protocol {protocol_id}.")
+    _scope(client, row[0])
+    requester = {"token": client.name, **({"model": body.model} if body.model else {})}
+    try:
+        request_id = approvals.request_registration(
+            conn, bot, protocol_id, body.label, requester=requester, note=body.note
+        )
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(409, str(refusal)) from refusal
+    except BotError as error:
+        raise HTTPException(502, f"The card was not posted, so nothing is pending: "
+                                 f"{error}") from error  # fmt: skip
+    return {"request_id": request_id, "status": "pending",
+            "note": "Sent. A person decides; unanswered means no."}  # fmt: skip
+
+
+@router.post("/lots", status_code=201)
+def submit_lot(body: NewLot, conn: Conn, client: Writer) -> dict:
+    """Freeze a set of requests as a lot. This sends nothing and asks nobody."""
+    _scope(client, body.project)
+    try:
+        return submit.submit_lot(conn, body.project, body.protocol, body.order, body.setup,
+                                 body.items, body.params, body.kind)  # fmt: skip
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(422, str(refusal)) from refusal
+
+
+def _lot_project(conn: psycopg.Connection, lot_id: int) -> str:
+    row = conn.execute(
+        'SELECT j.slug FROM lot l JOIN "order" o ON o.id = l.order_id JOIN protocol p '
+        "ON p.id = o.protocol_id JOIN project j ON j.id = p.project_id WHERE l.id = %s",
+        (lot_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, f"There is no lot {lot_id}.")
+    return row[0]
+
+
+_runs = ThreadPoolExecutor(8, thread_name_prefix="belt-run")
+
+
+def get_run_settings() -> runner.Settings:
+    return runner.Settings()
+
+
+def _optional_bot() -> Bot | None:
+    try:
+        return get_bot()
+    except HTTPException:
+        return None  # a run does not need the bot to be up; it needs an approved plan
+
+
+@router.post("/lots/{lot_id}/run", status_code=202)
+def run_lot(lot_id: int, conn: Conn, client: Writer,
+            settings: Annotated[runner.Settings, Depends(get_run_settings)],
+            bot: Annotated[Bot | None, Depends(_optional_bot)]) -> dict:  # fmt: skip
+    """Start sending what is left of a lot. Refused unless an approved plan covers it.
+    The run carries on in the background; poll GET /runs/{id}."""
+    _scope(client, _lot_project(conn, lot_id))
+    settings.account = settings.account or client.name
+    started: Future = Future()
+    _runs.submit(runner.run_lot, lot_id, bot, settings, started)
+    try:
+        run_id = started.result(timeout=20)
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(409, str(refusal)) from refusal
+    except NotYet:
+        raise HTTPException(503, "belt is busy with other runs; try again shortly.") from None
+    return {"run_id": run_id, "state": "running"}
+
+
+@router.get("/runs/{run_id}")
+def get_run(run_id: int, conn: Conn, client: Reader) -> dict:
+    row = conn.execute(
+        "SELECT lot_id, plan_id, state, status, started_at, ended_at, note, reserved_usd "
+        "FROM run WHERE id = %s",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(404, f"There is no run {run_id}.")
+    _scope(client, _lot_project(conn, row[0]))
+    counts = dict(conn.execute(
+        "SELECT outcome, count(*) FROM run_item WHERE run_id = %s GROUP BY outcome", (run_id,)
+    ).fetchall())  # fmt: skip
+    items = conn.execute("SELECT n_items FROM lot WHERE id = %s", (row[0],)).fetchone()[0]
+    spent = conn.execute(
+        "SELECT COALESCE(sum(cost_usd::numeric), 0) FROM response WHERE run_id = %s", (run_id,)
+    ).fetchone()[0]
+    keys = ("lot_id", "plan_id", "state", "status", "started_at", "ended_at", "note")
+    return {"run_id": run_id, **dict(zip(keys, row, strict=False)), "items": items,
+            "ok": counts.get("ok", 0), "error": counts.get("error", 0),
+            "cached": counts.get("cached", 0), "spent_usd": f"{Decimal(str(spent)):.6f}",
+            "set_aside_usd": str(row[7])}  # fmt: skip

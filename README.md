@@ -6,11 +6,15 @@ belt is the successor to [harness](https://github.com/cyrusae/harness): a servic
 
 ## Status
 
-belt does not send model requests yet. What exists:
+belt can send a lot of requests through OpenRouter, one ordinary request at a time, under an approved plan. What exists:
 
 - **The data model** (`migrations/`) and importers that backfill runs made with the old harness (`src/belt/importers/`).
 - **Plans and approvals** (`src/belt/approvals.py`): a plan lists lots, an allocation for each and a ceiling; belt asks through the approval bot ([rtfc](../rtfc)) and only a tap forwarded by the bot approves.
-- **An HTTP API for agents** (`src/belt/api.py`): create a plan, ask, cancel, look. No route approves.
+- **Submitting work** (`src/belt/submit.py`): a protocol draft, and a lot of requests frozen and hashed under an order.
+- **The runner** (`src/belt/runner.py`): the only code that spends money. Before each request it sets aside that request's worst-case cost, and money spent plus money set aside never passes the lot's allocation or the plan's ceiling. Every try is stored. After five failures in a row it pauses the plan, which only a Resume tap undoes.
+- **An HTTP API for agents** (`src/belt/api.py`): draft a protocol, submit a lot, create a plan, ask, run, cancel, look. No route approves.
+
+Not built yet: flex and batch sending, providers other than OpenRouter, recovery clauses, sealing, amendments and grants.
 
 The design lives in Notion under Homelab, "belt: design notes".
 
