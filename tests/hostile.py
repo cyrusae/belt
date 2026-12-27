@@ -523,7 +523,7 @@ PROVIDER_BAD: dict[str, dict | bytes] = {
     "content is an object": _message(content={"text": "Rating: 7"}),
     "content is a list of images": _message(content=[{"type": "image_url", "image_url": "x"}]),
     "only reasoning, no answer": _message(content="", reasoning="thinking " * 100),
-    "an error inside a 200": {"error": {"message": "Provider returned error", "code": 502}},
+    "an error inside a 200": {"error": {"message": "Provider returned error", "code": "x"}},
     "an error beside an answer": completion(error={"message": "upstream timed out", "code": 504}),
     "an error on the choice": _choice(finish_reason="error", error={"message": "overloaded"}),
     "finish reason is error": _choice(finish_reason="error"),

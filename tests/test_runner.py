@@ -209,7 +209,9 @@ def test_broken_http_from_a_provider_is_an_error_not_a_hang(conn, world, scenari
     if cost is not None:  # unknown whether it was billed: the worst case is on record
         assert Decimal(str(cost)) == WORST and source.startswith("assumed worst case")
     assert count(conn, "SELECT reserved_usd FROM run") == 0
-    if scenario in ENDLESS or scenario.startswith(("ok_but", "closes")):
+    if scenario != "ok_but_an_error_inside" and (
+        scenario in ENDLESS or scenario.startswith(("ok_but", "closes"))
+    ):
         assert cost is not None
 
 
@@ -654,3 +656,25 @@ def test_flex_asks_for_the_cheap_tier_and_says_when_it_was_not_given(conn, world
     rows = conn.execute("SELECT service_tier, extra->'flags' FROM response ORDER BY id").fetchall()
     assert rows == [("flex", []), ("default", ["flex_not_honored"])]
     assert count(conn, "SELECT mode FROM run") == "flex"
+
+
+def test_a_refusal_inside_a_200_costs_nothing_and_a_rate_limit_is_tried_again(conn, world):  # noqa: F811
+    limited = {"id": "gen-1", "error": {"code": 429, "message": "rate-limited upstream"}}
+    lot_id = lot_of(conn, 1)
+    approve(conn, world, [lot_id])
+    bodies = iter([limited, completion()])
+    with Hostile("ok", good=lambda path: json.dumps(next(bodies)).encode()) as server:
+        assert go(server, lot_id)["ok"] == 1
+    rows = conn.execute(
+        "SELECT status, cost_usd, extra->'flags' FROM response ORDER BY id"
+    ).fetchall()
+    assert rows[0] == ("error", None, ["no_usage", "refused_inside_a_200"]) and rows[1][0] == "ok"
+
+    other = lot_of(conn, order="gone", items=[
+        {"item_key": "x", "messages": [{"role": "user", "content": "other"}]}])  # fmt: skip
+    approve(conn, world, [other])
+    gone = {"error": {"code": 404, "message": "No allowed providers"}}
+    with serving(gone) as server:
+        assert go(server, other)["error"] == 1
+        assert len(server.requests) == 1  # not a "not now": asked once
+    assert count(conn, "SELECT cost_usd FROM response ORDER BY id DESC LIMIT 1") is None

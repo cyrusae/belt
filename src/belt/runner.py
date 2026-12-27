@@ -108,11 +108,14 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
         else:
             answer = openrouter.read(body, setup, price, mode)
             answer["raw"] = body
-            if answer["cost_usd"] is None:
+            refused = answer.pop("refused", None)
+            if refused is not None:
+                answer["flags"].append("refused_inside_a_200")  # costs nothing
+            elif answer["cost_usd"] is None:
                 answer.update(cost_usd=work.worst, cost_source="assumed worst case: no usage")
             elif answer["cost_usd"] > work.worst:
                 answer["flags"].append("cost_above_worst_case")
-            again = False
+            again = refused in NOT_NOW
         answer.update(attempt=attempt, started_at=started, ended_at=datetime.now(UTC))
         work.tries.append(_clean(answer, key))
         if not again or attempt > delivery["retries"]:
