@@ -21,13 +21,13 @@ What exists:
 - **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
+- **MCP tools** (`src/belt/mcp_server.py`): the same routes as tools, one per route, for agent clients that speak MCP. Start it as a command with `BELT_URL` and the agent's own `BELT_TOKEN`: `uv run python -m belt.mcp_server`.
 
 Not built yet:
 
 - Batch sending (a plan can name it; the runner refuses it).
 - Providers other than OpenRouter.
 - Recovery clauses and amendments.
-- An MCP wrapper; agents use the HTTP routes.
 - Telemetry.
 - A working deployment: the manifests in `k8s/` do not yet give the service a database.
 
