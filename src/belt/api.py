@@ -83,6 +83,9 @@ class PlanLot(BaseModel):
     depends_on: list[int] = []
     hold_after: bool = False
     mode: Literal["sync", "flex", "batch"] = "sync"
+    # Any of concurrency, pause_after, retries, timeout_s. What is left out gets belt's
+    # default; the card shows all four and marks any that were changed.
+    delivery: dict = {}
 
 
 class NewPlan(BaseModel):
@@ -123,7 +126,7 @@ def get_plan(plan_id: int, conn: Conn, client: Reader) -> dict:
         (plan_id,),
     ).fetchone()
     lots = conn.execute(
-        'SELECT pl.lot_id, o.slug, pl.allocation_usd, pl.hold_after FROM plan_lot pl '
+        'SELECT pl.lot_id, o.slug, pl.allocation_usd, pl.hold_after, pl.delivery FROM plan_lot pl '
         'JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
         "WHERE pl.plan_id = %s ORDER BY o.slug",
         (plan_id,),
@@ -138,8 +141,8 @@ def get_plan(plan_id: int, conn: Conn, client: Reader) -> dict:
         "hash_prefix": digest[: approvals.HASH_PREFIX], "ceiling_usd": str(ceiling),
         "supersedes": supersedes,
         "lots": [{"lot_id": a, "order": b, "allocation_usd": str(c), "hold_after": d,
-                  "spent_usd": str(approvals.lot_spend(conn, a, plan_id))}
-                 for a, b, c, d in lots],
+                  "delivery": e, "spent_usd": str(approvals.lot_spend(conn, a, plan_id))}
+                 for a, b, c, d, e in lots],
         "requests": [{"request_id": a, "status": b, "requested_at": c, "decided_at": d,
                       "expires_at": e} for a, b, c, d, e in requests],
     }  # fmt: skip

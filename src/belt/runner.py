@@ -39,10 +39,6 @@ from belt.providers import openrouter
 
 log = logging.getLogger(__name__)
 
-CONCURRENCY = 4
-PAUSE_AFTER = 5  # failures in a row
-DEADLINE_S = 300.0  # for one whole request, however slowly the answer arrives
-RETRIES = 2
 BACKOFF_S = 2.0
 BACKOFF_MAX_S = 30.0
 MAX_ANSWER_BYTES = 5_000_000
@@ -52,12 +48,10 @@ NOT_NOW = (429, 503)
 
 @dataclass
 class Settings:
-    """How to send. These are delivery choices; they will move onto the plan."""
+    """Where to send and with what key. How a lot is sent (requests at a time, when to
+    pause, retries, the time limit) is not here: the runner takes those from the plan, so
+    they are what the approval covered."""
 
-    concurrency: int = CONCURRENCY
-    pause_after: int = PAUSE_AFTER
-    deadline_s: float = DEADLINE_S
-    retries: int = RETRIES
     backoff_s: float = BACKOFF_S
     url: str = openrouter.URL
     key: str | None = None  # default: the environment
@@ -86,14 +80,15 @@ def _clean(value, secret: str):
     return value
 
 
-def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, key: str) -> None:
+def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, key: str,
+          delivery: dict) -> None:  # fmt: skip
     """Runs in a worker thread. Touches no database; fills in `work.tries`."""
     payload = openrouter.build(setup, work.body, lot_params, work.seed)
-    for attempt in range(1, s.retries + 2):
+    for attempt in range(1, delivery["retries"] + 2):
         started = datetime.now(UTC)
         retry_after = None
         try:
-            body = fetch_json("POST", s.url, deadline_s=s.deadline_s, body=payload,
+            body = fetch_json("POST", s.url, deadline_s=delivery["timeout_s"], body=payload,
                               headers={"Authorization": f"Bearer {key}"},
                               max_bytes=MAX_ANSWER_BYTES)  # fmt: skip
         except OutsideError as error:
@@ -117,14 +112,15 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
             again = False
         answer.update(attempt=attempt, started_at=started, ended_at=datetime.now(UTC))
         work.tries.append(_clean(answer, key))
-        if not again or attempt > s.retries:
+        if not again or attempt > delivery["retries"]:
             return
         time.sleep(min(retry_after or s.backoff_s * 2 ** (attempt - 1), BACKOFF_MAX_S))
 
 
 def _covering_plan(conn: psycopg.Connection, lot_id: int):
     return conn.execute(
-        "SELECT p.id, p.status, pl.allocation_usd, p.ceiling_usd, pl.mode FROM plan_lot pl "
+        "SELECT p.id, p.status, pl.allocation_usd, p.ceiling_usd, pl.mode, pl.delivery "
+        "FROM plan_lot pl "
         "JOIN plan p ON p.id = pl.plan_id WHERE pl.lot_id = %s "
         "AND p.status IN ('approved', 'paused') ORDER BY p.id DESC LIMIT 1",
         (lot_id,),
@@ -255,7 +251,7 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     if plan is None:
         raise NotAllowed(f"No approved plan covers lot {lot_id}. Create a plan that lists it "
                          "and request approval; only a person can approve.")  # fmt: skip
-    plan_id, status, _, _, mode = plan
+    plan_id, status, _, _, mode, delivery = plan
     if status != "approved":
         raise NotAllowed(
             f"Plan {plan_id} is {status}. It resumes when its Resume button is tapped."
@@ -292,11 +288,12 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     ).fetchone()[0]
     conn.commit()
     return run_id, {"plan_id": plan_id, "setup": setup, "lot_params": lot_params,
-                    "price": price, "key": key, "limit": limit}  # fmt: skip
+                    "price": price, "key": key, "limit": limit, "delivery": delivery}  # fmt: skip
 
 
 def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx: dict) -> dict:
     plan_id, setup, price = ctx["plan_id"], ctx["setup"], ctx["price"]
+    delivery = ctx["delivery"]
     project_wide = conn.execute(
         "SELECT li.id, q.id, q.body, q.seed, (SELECT max(r.id) FROM response r "
         "WHERE r.request_id = q.id AND r.status = 'ok') FROM lot_item li "
@@ -323,16 +320,16 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
     pending = list(todo.values())
     flying: dict[Future, _Work] = {}
     stop, failures_in_a_row, last_error, sent = None, 0, None, 0
-    with ThreadPoolExecutor(max(1, s.concurrency)) as pool:
+    with ThreadPoolExecutor(delivery["concurrency"]) as pool:
         while flying or (pending and not stop):
-            while pending and not stop and len(flying) < s.concurrency:
+            while pending and not stop and len(flying) < delivery["concurrency"]:
                 stop = _reserve(conn, run_id, plan_id, lot_id, pending[0].worst)
                 if stop:
                     break
                 work = pending.pop(0)
                 sent += 1
                 flying[pool.submit(_send, work, setup, ctx["lot_params"], price, s,
-                                   ctx["key"])] = work  # fmt: skip
+                                   ctx["key"], delivery)] = work  # fmt: skip
             if not flying:
                 break
             done, _ = wait(flying, return_when=FIRST_COMPLETED)
@@ -351,7 +348,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
                 else:
                     failures_in_a_row += 1
                     last_error = work.tries[-1].get("error")
-                    if failures_in_a_row >= s.pause_after and not stop:
+                    if failures_in_a_row >= delivery["pause_after"] and not stop:
                         stop = "paused_failures"
 
     counts = dict(conn.execute(
