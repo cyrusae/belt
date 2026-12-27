@@ -132,7 +132,7 @@ def test_a_grant_can_be_denied_ignored_or_revoked(conn, world):  # noqa: F811
      ({"lasts": timedelta(days=30)}, "between five minutes and seven days"),
      ({"per_lot_usd": "5"}, "cannot be above"), ({"note": "  "}, "says what it is for"),
      ({"funding_source": ""}, "funding source"), ({"per_lot_requests": 0}, "at least 1"),
-     ({"ceiling": "0"}, "at least a cent")],
+     ({"ceiling": "0"}, "at least"), ({"ceiling": "0.0005"}, "at least")],
 )  # fmt: skip
 def test_a_grant_that_makes_no_sense_is_not_asked_for(conn, world, change, why):  # noqa: F811
     asks = len(world.asks)
