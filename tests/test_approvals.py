@@ -20,7 +20,7 @@ class FakeBot:
 
     def preview_ask(self, ask):
         if self.too_long and not any(s.get("place") == "thread" for s in ask["sections"]):
-            raise BotError("approval bot answered 422: computed content needs 2400 characters")
+            raise BotError("approval bot answered 422: computed content needs 2400 characters", 422)
         return {"body_chars": 100, "body_limit": 2000}
 
     def post_ask(self, ask):

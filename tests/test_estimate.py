@@ -147,10 +147,10 @@ def test_posting_a_card_is_retried_once_when_no_answer_comes_back():
         calls.append(request.content)
         if len(calls) == 1:
             raise httpx.ReadTimeout("lost")
-        return httpx.Response(201, json={"channel_id": "c", "message_id": "m"})
+        return httpx.Response(201, json={"channel_id": "11", "message_id": "22"})
 
     bot = HttpBot("http://bot", "t", transport=httpx.MockTransport(flaky))
-    assert bot.post_ask({"request_id": "r"})["message_id"] == "m"
+    assert bot.post_ask({"request_id": "r"})["message_id"] == "22"
     assert len(calls) == 2 and calls[0] == calls[1]  # identical, so the bot can recognise it
 
     def refuses(request):
