@@ -18,7 +18,7 @@ from datetime import datetime
 
 import psycopg
 
-from belt.approvals import DELIVERY, NotAllowed, _fact, _money, _outcome
+from belt.approvals import DELIVERY, NotAllowed, _fact, _outcome, _spent
 from belt.bot import Bot, BotError
 
 BUTTONS = {
@@ -238,6 +238,5 @@ def run_facts(summary: dict, slug: str) -> list[dict]:
         _fact(f"{summary['ok'] + summary['cached']:,} of {summary['items']:,}", "Answered"),
         _fact(f"{summary['error']:,}", "Failed"),
         _fact(f"{summary['not_sent']:,}", "Not sent"),
-        _fact(_money(summary["cost_usd"]), "Spent in this run", "money",
-              "less than a cent" if 0 < float(summary["cost_usd"]) < 0.005 else None),
+        _fact(_spent(summary["cost_usd"]), "Spent in this run", "money"),
     ]  # fmt: skip

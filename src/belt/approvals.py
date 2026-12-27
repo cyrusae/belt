@@ -50,8 +50,19 @@ def up_to_cent(value) -> Decimal:
 
 
 def _money(value) -> str:
-    """Money for a person to read: always rounded up, so nothing real ever shows as $0.00."""
+    """A budget or an estimate, for a person to read: rounded up to the cent. "Up to
+    $0.01" is true of two hundredths of a cent, and "$0.00" would not be. Only what is
+    shown is rounded; what is stored and enforced is exact."""
     return f"${up_to_cent(value):,.2f}"
+
+
+def _spent(value) -> str:
+    """Money that actually went, or is actually left: rounded the ordinary way, except
+    that a real amount under a cent says so and never reads as $0.00."""
+    value = Decimal(str(value))
+    if 0 < value < CENT:
+        return "under $0.01"
+    return f"${value.quantize(CENT, rounding='ROUND_HALF_UP'):,.2f}"
 
 
 # How a lot is sent. A plan may leave any of these out; belt fills in the default, stores
@@ -911,7 +922,7 @@ def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[b
     ).fetchone()[0]
     if spent + set_aside + Decimal(str(next_cost_usd)) > allocation:
         return False, (
-            f"Lot {lot_id} has spent {_money(spent)} of its {_money(allocation)} allocation in "
+            f"Lot {lot_id} has spent {_spent(spent)} of its {_money(allocation)} allocation in "
             f"plan {plan_id}; the next step would pass it. This needs a budget checkpoint: "
             "create a superseding plan with a larger allocation and request approval."
         )

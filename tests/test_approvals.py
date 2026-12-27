@@ -273,3 +273,10 @@ def test_a_card_the_bot_says_is_too_long_falls_back_to_the_summary(conn, lots): 
     sections = bot.asks[0]["sections"]
     assert sum(len(s["rows"]) for s in sections if s.get("place") == "thread") == len(lots)
     assert any(s["title"].endswith("(each listed in the thread)") for s in sections)
+
+
+def test_budgets_round_up_and_spent_money_never_reads_as_nothing():
+    assert approvals._money("0.0002") == "$0.01" and approvals._money("1.001") == "$1.01"
+    assert approvals._money(0) == "$0.00" and approvals._money("0.01") == "$0.01"
+    assert approvals._spent("0.00005") == "under $0.01" and approvals._spent(0) == "$0.00"
+    assert approvals._spent("0.014") == "$0.01" and approvals._spent("1234.565") == "$1,234.57"
