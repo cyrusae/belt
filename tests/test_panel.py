@@ -262,3 +262,39 @@ def test_the_page_can_be_narrowed_to_named_accounts(page, access, monkeypatch):
     assert page.get("/panel", headers={"Cf-Access-Jwt-Assertion": access()}).status_code == 200
     other = access(email="someone@example.com")
     assert page.get("/panel", headers={"Cf-Access-Jwt-Assertion": other}).status_code == 403
+
+
+def test_the_home_network_is_let_in_only_if_told_to(conn, world, page, access, monkeypatch):  # noqa: F811
+    edge = {"CF-Ray": "8f1a2b3c4d5e6f70-SEA", "CF-Connecting-IP": "203.0.113.9"}
+    assert page.get("/panel").status_code == 403  # not by default
+    monkeypatch.setenv("BELT_PANEL_TRUST_DIRECT", "on")
+    assert page.get("/panel").status_code == 200  # no token, not via Cloudflare: the LAN
+
+    # Anything Cloudflare carried still needs Access's token, whatever the setting. This is
+    # what protects the page if the tunnel is ever set up without Access in front.
+    assert page.get("/panel", headers=edge).status_code == 403
+    for one in ("CF-Ray", "CF-Connecting-IP", "CDN-Loop", "CF-Visitor"):
+        assert page.get("/panel", headers={one: "x"}).status_code == 403, one
+    assert (
+        page.get("/panel", headers={**edge, "Cf-Access-Jwt-Assertion": access()}).status_code == 200
+    )
+
+    # A token that is present must be good: there is no falling back to "it's the LAN".
+    bad = access(key=access.other_key)
+    assert page.get("/panel", headers={"Cf-Access-Jwt-Assertion": bad}).status_code == 403
+    page.cookies.set("CF_Authorization", bad)
+    assert page.get("/panel").status_code == 403
+    page.cookies.clear()
+
+    # And a stop from the LAN works with no sign-in.
+    lot_id = lot_of(conn, 1)
+    plan_id = approve(conn, world, [lot_id])
+    assert "is cancelled" in press(page, "cancel", plan=plan_id).text
+
+
+def test_the_lan_works_before_the_cloudflare_side_is_set_up(page, access, monkeypatch):
+    monkeypatch.setenv("BELT_PANEL_TRUST_DIRECT", "on")
+    monkeypatch.delenv("BELT_PANEL_ACCESS_AUD")
+    assert page.get("/panel").status_code == 200
+    through = page.get("/panel", headers={"CF-Ray": "x", "Cf-Access-Jwt-Assertion": access()})
+    assert through.status_code == 503 and "not set up" in through.text

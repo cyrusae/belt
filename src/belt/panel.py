@@ -16,10 +16,18 @@ issued for this page (its audience tag) by this team and has not expired. So a r
 that reaches the pod without going through Access, from the home network for instance,
 is refused: the address being reachable is not enough.
 
+A request that did not come through Cloudflare at all can only have come from the home
+network or the tailnet, because the page's address is private and the tunnel refuses
+whatever Access has not signed. With BELT_PANEL_TRUST_DIRECT=on such a request is let in
+with no sign-in: being on the network is the login. belt tells the two apart by the
+headers Cloudflare's edge adds to everything it carries, which a caller on the internet
+cannot remove; so if the tunnel were ever set up without Access, those requests would
+still be refused here.
+
 Settings: BELT_PANEL=on switches the page on. BELT_PANEL_ACCESS_TEAM is the Cloudflare
 team name and BELT_PANEL_ACCESS_AUD the Access application's audience tag; with a team
 set and no tag the page refuses everyone, so a half-finished setup is closed, not open.
-BELT_PANEL_ACCESS_EMAILS optionally narrows it to listed addresses. With no team set
+BELT_PANEL_ACCESS_EMAILS optionally narrows the Access side to listed addresses. With no team set
 (the dev copy, reached by port-forward) there is no sign-in check. BELT_PANEL_HOST makes
 the page answer only for that host name.
 
@@ -72,6 +80,9 @@ a.btn.quiet,button.quiet{background:#111;color:#eee}h2{border-color:#444}}
 """
 
 
+# Added by Cloudflare's edge to every request it carries. Their absence means the request
+# did not come through Cloudflare.
+CLOUDFLARE_HEADERS = ("cf-ray", "cf-connecting-ip", "cdn-loop", "cf-visitor")
 _keys: tuple[float, dict] = (0.0, {})  # when fetched, and Cloudflare's keys by key id
 KEYS_FOR_S = 3600
 
@@ -99,12 +110,18 @@ def _signed_in(request: Request) -> None:
     if not team:
         return  # no sign-in configured: the dev copy, reached by port-forward
     audience = os.environ.get("BELT_PANEL_ACCESS_AUD")
-    if not audience:
-        raise HTTPException(503, "The panel's sign-in is not set up (no audience tag).")
     token = (request.headers.get("cf-access-jwt-assertion")
              or request.cookies.get("CF_Authorization"))  # fmt: skip
-    if not token:
+    through_cloudflare = any(h in request.headers for h in CLOUDFLARE_HEADERS)
+    if not token and not through_cloudflare:
+        # Straight to Traefik: the home network or the tailnet. Trusted only if told to.
+        if os.environ.get("BELT_PANEL_TRUST_DIRECT", "off") == "on":
+            return
         raise HTTPException(403, "Open this page through Cloudflare Access.")
+    if not token:
+        raise HTTPException(403, "This came through Cloudflare without an Access sign-in.")
+    if not audience:
+        raise HTTPException(503, "The panel's sign-in is not set up (no audience tag).")
     try:
         key = _access_keys(team).get(jwt.get_unverified_header(token).get("kid"))
         if key is None:
