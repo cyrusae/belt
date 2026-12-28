@@ -65,9 +65,10 @@ def waiting_on(conn: psycopg.Connection, plan_id: int, lot_id: int) -> list[str]
 
 
 def stop_and_ask(conn: psycopg.Connection, bot: Bot | None, plan_id: int, lot_id: int,
-                 trigger: str, note: str, facts: list[dict] | None = None) -> str | None:  # fmt: skip
-    """Record the stop, then ask. The stop is what matters and is committed first; if the
-    question cannot be posted it can be asked again (`ask_again`)."""
+                 trigger: str, note: str, facts: list[dict] | None = None) -> str:  # fmt: skip
+    """Record the stop and the question together, then try to post the question. The
+    stop is what matters. If the bot cannot be reached the question stays owed and is
+    posted when it can be (`deliver_questions`), with no agent involved."""
     if trigger == "failures":
         conn.execute(
             "UPDATE plan_lot SET state = 'paused', state_note = %s WHERE plan_id = %s "
@@ -80,12 +81,17 @@ def stop_and_ask(conn: psycopg.Connection, bot: Bot | None, plan_id: int, lot_id
             "AND status = 'approved'",
             (note[:900], plan_id),
         )
+    request_id = _question(conn, plan_id, lot_id, trigger, note, facts or [])
     conn.commit()
-    return _ask(conn, bot, plan_id, lot_id, trigger, note, facts or [])
+    if bot is not None:
+        try:
+            _post_question(conn, bot, request_id)
+        except BotError:
+            pass  # still owed
+    return request_id
 
 
-def ask_again(conn: psycopg.Connection, bot: Bot, lot_id: int) -> str:
-    """Post the question again for a lot that is stopped with no card anyone can answer."""
+def _stopped(conn: psycopg.Connection, lot_id: int):
     row = conn.execute(
         "SELECT pl.plan_id, pl.state, pl.state_note, p.status, p.pause_note FROM plan_lot pl "
         "JOIN plan p ON p.id = pl.plan_id WHERE pl.lot_id = %s "
@@ -96,25 +102,84 @@ def ask_again(conn: psycopg.Connection, bot: Bot, lot_id: int) -> str:
         raise NotAllowed(f"No live plan covers lot {lot_id}.")
     plan_id, state, state_note, plan_status, pause_note = row
     if state == "paused":
-        trigger, note = "failures", state_note
-    elif plan_status == "paused" and pause_note:
-        trigger, note = "hold_point", pause_note
-    else:
-        raise NotAllowed(f"Lot {lot_id} is not stopped waiting for an answer "
-                         f"(lot {state}, plan {plan_id} {plan_status}).")  # fmt: skip
-    if conn.execute(
-        "SELECT 1 FROM approval_request WHERE plan_id = %s AND kind = 'pause' AND trigger = %s "
-        "AND status = 'pending' AND message_id IS NOT NULL "
-        "AND (trigger = 'hold_point' OR lot_id = %s)",
+        return plan_id, "failures", state_note
+    if plan_status == "paused" and pause_note:
+        return plan_id, "hold_point", pause_note
+    raise NotAllowed(f"Lot {lot_id} is not stopped waiting for an answer "
+                     f"(lot {state}, plan {plan_id} {plan_status}).")  # fmt: skip
+
+
+def ask_again(conn: psycopg.Connection, bot: Bot, lot_id: int) -> str:
+    """Post the question now for a lot that is stopped with no card anyone can answer.
+    belt does this itself once a minute; this is for not waiting."""
+    plan_id, trigger, note = _stopped(conn, lot_id)
+    found = conn.execute(
+        "SELECT id, message_id FROM approval_request WHERE plan_id = %s AND kind = 'pause' "
+        "AND trigger = %s AND status = 'pending' AND (trigger = 'hold_point' OR lot_id = %s) "
+        "ORDER BY requested_at DESC LIMIT 1",
         (plan_id, trigger, lot_id),
-    ).fetchone():
+    ).fetchone()
+    if found and found[1]:
         raise NotAllowed("That question is already posted and waiting for a person.")
-    request_id = _ask(conn, bot, plan_id, lot_id, trigger, note or "", [], must_post=True)
+    if found:
+        request_id = found[0]
+    else:  # stopped before questions were kept when they could not be posted
+        request_id = _question(conn, plan_id, lot_id, trigger, note or "", [])
+        conn.commit()
+    _post_question(conn, bot, request_id)
     return request_id
 
 
-def _ask(conn, bot: Bot | None, plan_id: int, lot_id: int, trigger: str, note: str,
-         facts: list[dict], must_post: bool = False) -> str | None:  # fmt: skip
+def deliver_questions(conn: psycopg.Connection, bot: Bot) -> dict:
+    """Post pause questions that could not be posted when they were raised. One that no
+    longer applies (the plan was cancelled, the lot resumed some other way) is closed
+    and never posted."""
+    done = {"questions": 0, "dropped": 0, "failed": None}
+    rows = conn.execute(
+        "SELECT r.id, r.trigger, pl.state, p.status, p.pause_note FROM approval_request r "
+        "JOIN plan p ON p.id = r.plan_id JOIN plan_lot pl ON pl.plan_id = r.plan_id "
+        "AND pl.lot_id = r.lot_id WHERE r.kind = 'pause' AND r.status = 'pending' "
+        "AND r.message_id IS NULL ORDER BY r.requested_at"
+    ).fetchall()
+    for request_id, trigger, lot_state, plan_status, pause_note in rows:
+        live = plan_status in ("approved", "paused")
+        stands = live and (lot_state == "paused" if trigger == "failures"
+                           else plan_status == "paused" and pause_note is not None)  # fmt: skip
+        if not stands:
+            conn.execute(
+                "UPDATE approval_request SET status = 'cancelled', "
+                "note = 'never posted: no longer applied by the time the bot was reachable' "
+                "WHERE id = %s",
+                (request_id,),
+            )
+            conn.commit()
+            done["dropped"] += 1
+            continue
+        try:
+            _post_question(conn, bot, request_id)
+        except BotError as error:
+            done["failed"] = str(error)[:200]
+            break
+        done["questions"] += 1
+    return done
+
+
+def _post_question(conn: psycopg.Connection, bot: Bot, request_id: str) -> None:
+    ask = conn.execute(
+        "SELECT rendered FROM approval_request WHERE id = %s", (request_id,)
+    ).fetchone()[0]
+    posted = bot.post_ask(ask)
+    conn.execute(
+        "UPDATE approval_request SET channel_id = %s, message_id = %s, thread_id = %s "
+        "WHERE id = %s",
+        (posted["channel_id"], posted["message_id"], posted.get("thread_id"), request_id),
+    )
+    conn.commit()
+
+
+def _question(conn, plan_id: int, lot_id: int, trigger: str, note: str,
+              facts: list[dict]) -> str:  # fmt: skip
+    """Record the question as a pending request. No commit: it rides with the stop."""
     plan_hash, project_id, delivery, slug, decided_at = conn.execute(
         "SELECT p.content_hash, p.project_id, pl.delivery, o.slug, (SELECT max(r.decided_at) "
         "FROM approval_request r WHERE r.plan_id = p.id AND r.kind = 'plan' "
@@ -159,26 +224,6 @@ def _ask(conn, bot: Bot | None, plan_id: int, lot_id: int, trigger: str, note: s
         (request_id, project_id, trigger, plan_id, lot_id, digest, json.dumps({"lot": slug}),
          json.dumps(ask)),
     )  # fmt: skip
-    conn.commit()
-    try:
-        if bot is None:
-            raise BotError("the approval bot is not configured")
-        posted = bot.post_ask(ask)
-    except BotError as error:
-        conn.execute(
-            "UPDATE approval_request SET status = 'cancelled', note = %s WHERE id = %s",
-            (f"not posted: {error}"[:500], request_id),
-        )
-        conn.commit()
-        if must_post:
-            raise
-        return None
-    conn.execute(
-        "UPDATE approval_request SET channel_id = %s, message_id = %s, thread_id = %s "
-        "WHERE id = %s",
-        (posted["channel_id"], posted["message_id"], posted.get("thread_id"), request_id),
-    )
-    conn.commit()
     return request_id
 
 

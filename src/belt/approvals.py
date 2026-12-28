@@ -22,7 +22,7 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import estimate
+from belt import estimate, outbox
 from belt.bot import Bot, BotError
 
 HASH_PREFIX = 12  # characters of the hash that travel in a button (rtfc's contract)
@@ -507,19 +507,24 @@ def _mark_superseded(conn: psycopg.Connection, bot: Bot, old_plan: int, by: str)
     conn.commit()
     for request_id, digest, channel_id, message_id in rows:
         if message_id:
-            _set_card(bot, message_id, channel_id, request_id, digest, "superseded",
-                      "neutral", f"Replaced by request {by}.")  # fmt: skip
+            outbox.owe_status(conn, request_id, "superseded", "neutral",
+                              f"Replaced by request {by}.")  # fmt: skip
+    conn.commit()
+    deliver_owed(conn, bot)
 
 
-def _set_card(bot: Bot, message_id, channel_id, request_id, digest, status, tone, detail=None):
-    """Update a card's footer. Best effort: the database is the record, the card displays it."""
-    try:
-        bot.put_status(message_id, {
-            "channel_id": channel_id, "request_id": request_id, "content_hash": digest,
-            "status": status, "tone": tone, "detail": detail, "buttons": [],
-        })  # fmt: skip
-    except BotError:
-        pass
+def deliver_owed(conn: psycopg.Connection, bot: Bot | None,
+                 now: datetime | None = None) -> dict:  # fmt: skip
+    """Send whatever is owed to the approval channel: footers, notices, pause questions.
+    Never raises for the bot being down; what cannot be sent stays owed."""
+    if bot is None:
+        return {"failed": "the approval bot is not configured"}
+    from belt import checkpoints
+
+    done = outbox.deliver(conn, bot, now)
+    if not done["failed"]:
+        done.update(checkpoints.deliver_questions(conn, bot))
+    return done
 
 
 def request_approval(
@@ -838,45 +843,92 @@ def expire_due(conn: psycopg.Connection, bot: Bot, now: datetime | None = None) 
     for request_id, kind, plan_id, protocol_id, digest, channel_id, message_id, numbers in rows:
         _decide(conn, request_id, "expired", None, None, now)
         _set_target(conn, kind, plan_id, protocol_id, "expired", numbers)
+        outbox.owe_status(conn, request_id, "expired", "neutral",
+                          "Not answered in time. Unanswered means no.")  # fmt: skip
         conn.commit()
-        if message_id:
-            _set_card(bot, message_id, channel_id, request_id, digest, "expired", "neutral",
-                      "Not answered in time. Unanswered means no.")  # fmt: skip
+    if rows:
+        deliver_owed(conn, bot)
     return len(rows)
 
 
-def cancel_plan(conn: psycopg.Connection, bot: Bot, plan_id: int, reason: str,
-                requester: dict | None = None) -> None:  # fmt: skip
-    """Stop a plan. Agents may do this, and every cancel is posted where approvals are."""
-    row = conn.execute("SELECT status, content_hash FROM plan WHERE id = %s", (plan_id,)).fetchone()
+def outstanding(conn: psycopg.Connection, plan_id: int) -> dict:
+    """What a stop does not undo: requests already sent and batches at the provider may
+    still finish and be billed. The money set aside for them is their worst case."""
+    in_flight, batches, set_aside = conn.execute(
+        "SELECT count(*) FILTER (WHERE state = 'running'), "
+        "count(*) FILTER (WHERE state = 'submitted'), COALESCE(sum(reserved_usd), 0) "
+        "FROM run WHERE plan_id = %s AND state IN ('running', 'submitted')",
+        (plan_id,),
+    ).fetchone()
+    return {"runs_sending": in_flight, "batches_at_the_provider": batches,
+            "worst_case_still_to_come_usd": str(set_aside)}  # fmt: skip
+
+
+def cancel_plan(conn: psycopg.Connection, bot: Bot | None, plan_id: int, reason: str,
+                requester: dict | None = None) -> dict:  # fmt: skip
+    """Stop a plan. Agents may do this, and every cancel is posted where approvals are.
+
+    The stop takes effect here, in the database, and does not wait for the approval bot
+    or need it: the notice and the card's new footer are recorded as owed in the same
+    transaction and delivered when the bot can be reached. Returns what is still
+    outstanding."""
+    row = conn.execute(
+        "SELECT status, content_hash FROM plan WHERE id = %s FOR UPDATE", (plan_id,)
+    ).fetchone()
     if row is None:
+        conn.rollback()
         raise NotAllowed(f"There is no plan {plan_id}.")
     if row[0] in ("cancelled", "denied", "expired", "superseded"):
+        conn.rollback()
         raise NotAllowed(f"Plan {plan_id} is already {row[0]}.")
     requests = conn.execute(
         "UPDATE approval_request SET status = 'cancelled', note = %s WHERE plan_id = %s "
-        "AND status IN ('pending', 'approved') RETURNING id, content_hash, channel_id, message_id",
+        "AND status IN ('pending', 'approved') RETURNING id, message_id",
         (reason, plan_id),
     ).fetchall()
     conn.execute("UPDATE plan SET status = 'cancelled' WHERE id = %s", (plan_id,))
+    for request_id, _ in requests:
+        outbox.owe_status(conn, request_id, "cancelled", "neutral",
+                          "Cancelled; see the notice below.")  # fmt: skip
+    left = outstanding(conn, plan_id)
+    effect = "No further requests are sent under this plan."
+    if left["runs_sending"] or left["batches_at_the_provider"]:
+        effect += (f" Already sent and not recalled: {left['runs_sending']} run(s) finishing "
+                   f"their requests in flight and {left['batches_at_the_provider']} batch(es) "
+                   f"at the provider, at most {_money(left['worst_case_still_to_come_usd'])} "
+                   "more.")  # fmt: skip
+    under = next((m for _, m in reversed(requests) if m), None)
+    outbox.owe_notice(conn, plan_id, {
+        **({"reply_to": under} if under else {}),
+        "request_id": f"c{plan_id}-{uuid.uuid4().hex[:12]}", "content_hash": row[1],
+        "title": f"Plan {plan_id} cancelled", "status": "cancelled", "tone": "neutral",
+        "requester": _requester_lines(requester or {}),
+        "sections": [{"provenance": "computed", "title": "Effect", "text": effect}],
+        "why": [{"provenance": "fresh", "text": reason}],
+    })  # fmt: skip
+    conn.commit()  # the stop, and the record of what is owed, together
+    deliver_owed(conn, bot)
+    return left
+
+
+def pause_everything(conn: psycopg.Connection, bot: Bot | None, reason: str) -> list[int]:
+    """Pause every approved plan, as a Pause all tap on each would. For when Discord or
+    the approval bot is not there to tap. A paused plan resumes only by its Resume button."""
+    plans = [r[0] for r in conn.execute(
+        "UPDATE plan SET status = 'paused', pause_note = NULL WHERE status = 'approved' "
+        "RETURNING id")]  # fmt: skip
+    for plan_id in plans:
+        card = conn.execute(
+            "SELECT id FROM approval_request WHERE plan_id = %s AND kind = 'plan' "
+            "AND status = 'approved' ORDER BY requested_at DESC LIMIT 1",
+            (plan_id,),
+        ).fetchone()
+        if card:
+            outbox.owe_status(conn, card[0], "paused", "warn",
+                              f"Paused from the command line: {reason}"[:300], [RESUME])  # fmt: skip
     conn.commit()
-    for request_id, digest, channel_id, message_id in requests:
-        if message_id:
-            _set_card(bot, message_id, channel_id, request_id, digest, "cancelled", "neutral",
-                      "Cancelled; see the notice below.")  # fmt: skip
-    under = next((m for _, _, _, m in reversed(requests) if m), None)
-    try:
-        bot.post_notice({
-            **({"reply_to": under} if under else {}),
-            "request_id": f"c{plan_id}-{uuid.uuid4().hex[:12]}", "content_hash": row[1],
-            "title": f"Plan {plan_id} cancelled", "status": "cancelled", "tone": "neutral",
-            "requester": _requester_lines(requester or {}),
-            "sections": [{"provenance": "computed", "title": "Effect",
-                          "text": "No further requests are sent under this plan."}],
-            "why": [{"provenance": "fresh", "text": reason}],
-        })  # fmt: skip
-    except BotError:
-        pass
+    deliver_owed(conn, bot)
+    return plans
 
 
 def lot_spend(conn: psycopg.Connection, lot_id: int, plan_id: int) -> Decimal:

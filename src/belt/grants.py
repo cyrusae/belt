@@ -24,6 +24,7 @@ from decimal import Decimal
 
 import psycopg
 
+from belt import outbox
 from belt.approvals import (
     APPROVE,
     DENY,
@@ -35,6 +36,7 @@ from belt.approvals import (
     _post,
     _requester_lines,
     _spent,
+    deliver_owed,
 )  # fmt: skip
 from belt.bot import Bot, BotError
 
@@ -235,19 +237,11 @@ def start_under(conn: psycopg.Connection, bot: Bot, plan_id: int, grant_id: int,
          json.dumps(notice), now, card[1] if card else None, card[2] if card else None,
          plan_ceiling, f"under grant {grant_id}"),
     )  # fmt: skip
-    conn.commit()
     # Announced after the fact: the grant already allowed it, and a bot that is down must
-    # not be able to undo an approval. The record says whether the announcement got out.
-    try:
-        posted = bot.post_notice(notice)
-        conn.execute(
-            "UPDATE approval_request SET channel_id = %s, message_id = %s WHERE id = %s",
-            (posted["channel_id"], posted["message_id"], request_id),
-        )
-    except BotError as error:
-        conn.execute("UPDATE approval_request SET note = %s WHERE id = %s",
-                     (f"under grant {grant_id}; not announced: {error}"[:500], request_id))  # fmt: skip
+    # not be able to undo an approval. The announcement is owed until it is delivered.
+    outbox.owe_notice(conn, plan_id, notice)
     conn.commit()
+    deliver_owed(conn, bot)
     return request_id
 
 

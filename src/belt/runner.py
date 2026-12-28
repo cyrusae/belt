@@ -31,9 +31,9 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import checkpoints, db, prices, telemetry
-from belt.approvals import NotAllowed, start_refusal
-from belt.bot import Bot, BotError
+from belt import checkpoints, db, outbox, prices, telemetry
+from belt.approvals import NotAllowed, deliver_owed, start_refusal
+from belt.bot import Bot
 from belt.outside import OutsideError, fetch_json
 from belt.providers import openrouter
 
@@ -471,28 +471,49 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
 
 
 def _tell(conn: psycopg.Connection, bot: Bot | None, summary: dict, facts: list[dict]) -> None:
-    """Say under the plan's card that a run stopped at its limit. Best effort: the database
-    is the record."""
-    if bot is None:
-        return
+    """Say under the plan's card that a run stopped at its limit. Recorded as owed and
+    delivered when the approval bot can be reached."""
     card = conn.execute(
         "SELECT content_hash, message_id FROM approval_request WHERE plan_id = %s "
         "AND kind = 'plan' AND message_id IS NOT NULL ORDER BY requested_at DESC LIMIT 1",
         (summary["plan_id"],),
     ).fetchone()
-    try:
-        bot.post_notice({
-            **({"reply_to": card[1]} if card else {}),
-            "request_id": f"r{summary['run_id']}-{uuid.uuid4().hex[:12]}",
-            "content_hash": card[0] if card else uuid.uuid4().hex * 2,
-            "title": f"Run {summary['run_id']} stopped at its limit",
-            "status": "stopped", "tone": "warn", "requester": [],
-            "sections": [{"provenance": "computed", "title": "Run", "facts": facts},
-                         {"provenance": "computed", "title": "Why it stopped",
-                          "text": summary["note"][:900]}],
-        })  # fmt: skip
-    except BotError as error:
-        log.warning("could not post about run %s: %s", summary["run_id"], error)
+    outbox.owe_notice(conn, summary["plan_id"], {
+        **({"reply_to": card[1]} if card else {}),
+        "request_id": f"r{summary['run_id']}-{uuid.uuid4().hex[:12]}",
+        "content_hash": card[0] if card else uuid.uuid4().hex * 2,
+        "title": f"Run {summary['run_id']} stopped at its limit",
+        "status": "stopped", "tone": "warn", "requester": [],
+        "sections": [{"provenance": "computed", "title": "Run", "facts": facts},
+                     {"provenance": "computed", "title": "Why it stopped",
+                      "text": summary["note"][:900]}],
+    })  # fmt: skip
+    conn.commit()
+    deliver_owed(conn, bot)
+
+
+def sweep_dead(conn: psycopg.Connection) -> int:
+    """Close runs marked as sending that nothing is sending any more (belt was stopped
+    mid-run) and release the money they had set aside. A live run holds its lot's lock,
+    so a lot whose lock is free has no live run."""
+    closed = 0
+    for run_id, lot_id in conn.execute(
+        "SELECT id, lot_id FROM run WHERE state = 'running' ORDER BY id"
+    ).fetchall():
+        if not _lock(conn, lot_id):
+            continue
+        try:
+            closed += conn.execute(
+                "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, "
+                "ended_at = COALESCE(ended_at, now()), "
+                "note = 'belt stopped while this was running' WHERE id = %s AND state = 'running'",
+                (run_id,),
+            ).rowcount
+            conn.commit()
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s, %s)", (LOCK_SPACE, lot_id))
+            conn.commit()
+    return closed
 
 
 def waiting_lots(conn: psycopg.Connection) -> list[int]:

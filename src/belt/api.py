@@ -6,6 +6,7 @@ Refusals are written for the agent: what was refused and what to do instead.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,7 +16,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
@@ -26,6 +27,7 @@ from belt import (
     db,
     estimate,
     grants,
+    outbox,
     reading,
     routes,
     runner,
@@ -34,6 +36,8 @@ from belt import (
 from belt.bot import Bot, BotError, HttpBot
 
 router = APIRouter()
+log = logging.getLogger(__name__)
+TELL_WAIT_S = 2.0
 _bearer = HTTPBearer(auto_error=False)
 
 
@@ -206,14 +210,30 @@ def request_approval(plan_id: int, conn: Conn, client: Writer,
 
 @router.post("/plans/{plan_id}/cancel")
 def cancel_plan(plan_id: int, body: Cancel, conn: Conn, client: Writer,
-                bot: Annotated[Bot, Depends(get_bot)]) -> dict:  # fmt: skip
-    """Stop a plan. Allowed for agents, and always posted where approvals are."""
+                bot: Annotated[Bot | None, Depends(_optional_bot)]) -> dict:  # fmt: skip
+    """Stop a plan. Allowed for agents, and always posted where approvals are.
+
+    The stop takes effect before this answers and does not need the approval bot: the
+    notice is delivered when the bot can be reached. Requests already sent, and batches
+    at the provider, are not recalled; the answer says how much may still come in."""
     _scope(client, _plan_project(conn, plan_id))
     try:
-        approvals.cancel_plan(conn, bot, plan_id, body.reason, {"token": client.name})
+        left = approvals.cancel_plan(conn, None, plan_id, body.reason, {"token": client.name})
     except approvals.NotAllowed as refusal:
         raise HTTPException(409, str(refusal)) from refusal
-    return {"plan_id": plan_id, "status": "cancelled"}
+    # Tell the channel in the background, and give it a moment: with the bot up the
+    # notice is out before this answers, and with it down the agent is not kept waiting.
+    telling = _notify.submit(deliver_owed, bot)
+    try:
+        telling.result(timeout=TELL_WAIT_S)
+    except NotYet:
+        pass
+    owed = outbox.waiting(conn)
+    return {"plan_id": plan_id, "status": "cancelled", "outstanding": left,
+            "note": "No new requests are sent. " + (
+                "The approval channel has been told." if not owed else
+                "The approval channel could not be told yet; belt will post the notice as "
+                "soon as the bot can be reached.")}  # fmt: skip
 
 
 @router.get("/approvals")
@@ -331,17 +351,36 @@ def _lot_project(conn: psycopg.Connection, lot_id: int) -> str:
 
 
 _runs = ThreadPoolExecutor(8, thread_name_prefix="belt-run")
+_notify = ThreadPoolExecutor(2, thread_name_prefix="belt-tell")
+
+
+def deliver_owed(bot: Bot | None) -> None:
+    """Send what is owed to the approval channel. Runs in the background."""
+    try:
+        with db.connect() as conn:
+            approvals.deliver_owed(conn, bot)
+    except Exception:
+        log.exception("delivering to the approval channel failed")
 
 
 def get_run_settings() -> runner.Settings:
     return runner.Settings()
 
 
-def _optional_bot() -> Bot | None:
+def bot_or_none() -> Bot | None:
     try:
         return get_bot()
     except HTTPException:
-        return None  # a run does not need the bot to be up; it needs an approved plan
+        return None  # a run or a stop does not need the bot; asking does
+
+
+def _optional_bot(request: Request) -> Bot | None:
+    """The bot if one is set up, honouring a stand-in put in place for tests."""
+    provider = request.app.dependency_overrides.get(get_bot, get_bot)
+    try:
+        return provider()
+    except HTTPException:
+        return None
 
 
 @router.post("/lots/{lot_id}/run", status_code=202)
