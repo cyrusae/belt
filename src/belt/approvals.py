@@ -123,6 +123,10 @@ def plan_hash(lots: list[dict], ceiling_usd) -> str:
                     "hold_after": bool(x.get("hold_after", False)),
                     "mode": x.get("mode", "sync"),
                     "delivery": resolve_delivery(x.get("delivery")),
+                    # Only for lots on the researcher's own hardware, so every other
+                    # plan hashes as it always did.
+                    **({"limits": {"requests": x["request_limit"], "tokens": x["token_limit"]}}
+                       if x.get("token_limit") is not None else {}),
                 }
                 for x in lots
             ),
@@ -177,6 +181,27 @@ def create_plan(
         if via is not None and x["mode"] not in via.MODES:
             raise NotAllowed(f"Lot {x['lot_id']}: belt can send to {via.NAME} as "
                              f"{' or '.join(via.MODES)} so far, not as {x['mode']}.")  # fmt: skip
+        own = providers.own_hardware(x["estimate"]["route"]["api_provider"])
+        if own:
+            # No price per request, so the lot is bounded by what may be sent and produced.
+            if Decimal(str(x.get("allocation_usd") or 0)) != 0:
+                raise NotAllowed(f"Lot {x['lot_id']} runs on your own hardware, which has no "
+                                 "price per request. Leave allocation_usd out; bound it with "
+                                 "request_limit and token_limit.")  # fmt: skip
+            x["allocation_usd"] = 0
+            for limit, default in (("request_limit", x["estimate"]["to_send"]),
+                                   ("token_limit", x["estimate"]["worst_output_tokens"])):  # fmt: skip
+                value = default if x.get(limit) is None else x[limit]
+                if type(value) is not int or not 0 < value <= 10**12:
+                    raise NotAllowed(f"Lot {x['lot_id']}: {limit} is a whole number above zero"
+                                     + (" (nothing in this lot is left to send)." if not default
+                                        else "."))  # fmt: skip
+                x[limit] = value
+        elif x.get("request_limit") is not None or x.get("token_limit") is not None:
+            raise NotAllowed(f"Lot {x['lot_id']} is paid for per request, so dollars bound it. "
+                             "request_limit and token_limit are for lots on your own hardware.")  # fmt: skip
+        else:
+            x["request_limit"] = x["token_limit"] = None
         if x.get("allocation_usd") is None:
             if not x["estimate"]["priced"]:
                 route = x["estimate"]["route"]
@@ -205,6 +230,8 @@ def create_plan(
                 "hold_after": x.get("hold_after", False),
                 "mode": x["mode"],
                 "delivery": x["delivery"],
+                "request_limit": x["request_limit"],
+                "token_limit": x["token_limit"],
             }
             for x in lots
         ],
@@ -223,10 +250,11 @@ def create_plan(
     ).fetchone()[0]  # fmt: skip
     conn.cursor().executemany(
         "INSERT INTO plan_lot (plan_id, lot_id, allocation_usd, depends_on, hold_after, "
-        "estimate, mode, delivery) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+        "estimate, mode, delivery, request_limit, token_limit) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         [(plan_id, x["lot_id"], x["allocation_usd"], x.get("depends_on", []),
           x.get("hold_after", False), json.dumps(x["estimate"]), x["mode"],
-          json.dumps(x["delivery"])) for x in lots],
+          json.dumps(x["delivery"]), x["request_limit"], x["token_limit"]) for x in lots],
     )  # fmt: skip
     conn.commit()
     return plan_id
@@ -239,7 +267,8 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     rows = conn.execute(
         "SELECT l.id, l.content_hash, l.n_items, l.params, o.id, o.slug, o.kind, "
         "s.route_model_id, s.api_provider, s.inference_provider, pl.allocation_usd, "
-        "pl.hold_after, p.slug, p.label, p.registered_at, pl.estimate, pl.mode, pl.delivery "
+        "pl.hold_after, p.slug, p.label, p.registered_at, pl.estimate, pl.mode, pl.delivery, "
+        "pl.request_limit, pl.token_limit "
         'FROM plan_lot pl JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
         "JOIN setup s ON s.id = o.setup_id JOIN protocol p ON p.id = o.protocol_id "
         "WHERE pl.plan_id = %s ORDER BY o.slug, l.id",
@@ -247,8 +276,16 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     ).fetchall()
     keys = ("lot_id", "lot_hash", "n_items", "params", "order_id", "order", "kind", "model",
             "api_provider", "inference_provider", "allocation_usd", "hold_after", "protocol",
-            "label", "registered_at", "estimate", "mode", "delivery")  # fmt: skip
-    return [dict(zip(keys, row, strict=True)) for row in rows]
+            "label", "registered_at", "estimate", "mode", "delivery", "request_limit",
+            "token_limit")  # fmt: skip
+    lots = [dict(zip(keys, row, strict=True)) for row in rows]
+    if any(x["token_limit"] is not None for x in lots):
+        from belt import endpoints
+
+        for x in lots:  # where it would be sent right now, for the advisory rate
+            if x["token_limit"] is not None:
+                x["endpoint"] = endpoints.pick(conn, x["api_provider"], x["model"])
+    return lots
 
 
 def shared_name(names: list[str]) -> tuple[str, str]:
@@ -285,8 +322,12 @@ def _lot_row(x: dict, prefix: str = "", suffix: str = "") -> dict:
     """A lot as one row: its distinguishing name, then model, route, size and money."""
     route = x["api_provider"] + (f" > {x['inference_provider']}" if x["inference_provider"] else "")
     name = x["order"][len(prefix) : len(x["order"]) - len(suffix)] or x["order"]
-    facts = [_fact(x["model"], role="id"), _fact(route, "via"),
-             _fact(f"{x['n_items']:,} items"), _money_fact(x["allocation_usd"])]  # fmt: skip
+    facts = [_fact(x["model"], role="id"), _fact(route, "via"), _fact(f"{x['n_items']:,} items")]
+    if x.get("token_limit") is not None:  # own hardware: bounded by what is sent, not by money
+        facts.append(_fact(f"{x['request_limit']:,} requests, {x['token_limit']:,} output tokens",
+                           "limit"))  # fmt: skip
+    else:
+        facts.append(_money_fact(x["allocation_usd"]))
     if x["mode"] != "sync":
         facts.append(_fact(x["mode"]))
     if x["hold_after"]:
@@ -379,6 +420,19 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         _fact(f"{len(lots)} in {len(orders)} orders", "Lots"),
         _money_fact(ceiling, "Ceiling", f"allocations {_budget(total)}"),
     ]
+    own = [x for x in lots if x.get("token_limit") is not None]
+    if own:
+        # The hardware costs by the hour whatever is sent. The rate is advice, not a limit.
+        rates = sorted({f"${e['hourly_usd']:.2f}/hour on {e['name']}" for e in
+                        (x.get("endpoint") for x in own) if e and e["hourly_usd"] is not None})  # fmt: skip
+        waiting = sum(1 for x in own if not x.get("endpoint"))
+        note = "; ".join(rates) or "no hourly rate on record"
+        if waiting:
+            note += f"; {waiting} with no server registered yet"
+        head.append(_fact(
+            f"{len(own)} lot(s), {sum(x['request_limit'] for x in own):,} requests, "
+            f"{sum(x['token_limit'] for x in own):,} output tokens"[:80],
+            "Own hardware", note=f"limits, not dollars. Advisory: {note}"[:120]))  # fmt: skip
     estimates = [x["estimate"] or {} for x in lots]
     priced = [e for e in estimates if e.get("priced")]
     if priced:

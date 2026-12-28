@@ -96,24 +96,28 @@ def _setup(conn: psycopg.Connection, setup: dict) -> tuple[int, str]:
     # Same fields, same order of meaning, as the importer's setups, so the same setup
     # imported and submitted is one row.
     spec = {
-        "route_model_id": model, "api_provider": provider.NAME,
+        "route_model_id": model, "api_provider": setup["api_provider"],
         "inference_provider": setup.get("inference_provider"),
         "reasoning": setup.get("reasoning"), "sampling": sampling,
     }  # fmt: skip
     if setup.get("precision"):
         spec["precision"] = setup["precision"]
     if added.get("backend"):
-        spec["backend"] = added["backend"]  # for Anthropic, the API version it is sent on
+        spec["backend"] = added["backend"]  # Anthropic: the API version. vLLM: its version
+    if added.get("weights_revision"):
+        spec["weights_revision"] = added["weights_revision"]
     digest = _sha(spec)
     _storable(json.dumps(spec, ensure_ascii=False), "The setup")
     row = conn.execute(
         "INSERT INTO setup (content_hash, route_model_id, api_provider, inference_provider, "
-        "precision, reasoning, sampling, backend) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+        "precision, reasoning, sampling, backend, weights_revision) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (content_hash) DO UPDATE SET content_hash = EXCLUDED.content_hash "
         "RETURNING id",
-        (digest, model, provider.NAME, spec["inference_provider"], setup.get("precision"),
+        (digest, model, setup["api_provider"], spec["inference_provider"],
+         setup.get("precision"),
          None if spec["reasoning"] is None else json.dumps(spec["reasoning"]),
-         json.dumps(sampling), added.get("backend")),
+         json.dumps(sampling), added.get("backend"), added.get("weights_revision")),
     ).fetchone()  # fmt: skip
     return row[0], digest
 
@@ -144,7 +148,7 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
     provider = providers.get((setup or {}).get("api_provider") if isinstance(setup, dict) else None)
     bad = [k for k in params if provider is not None and k in provider.NOT_SENDABLE]
     if bad:
-        raise NotAllowed(f"'params' may not set {', '.join(bad)} for {provider.NAME}.")
+        raise NotAllowed(f"'params' may not set {', '.join(bad)} for {setup['api_provider']}.")
     limit = params.get("max_tokens")
     if type(limit) is not int or not 0 < limit <= 200_000:
         raise NotAllowed("'params' must set max_tokens (a whole number up to 200,000): it is "
@@ -184,11 +188,11 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
             seen.add((key, sample))
             body = {"messages": _messages(item, where)}
             if seed is not None and not provider.SEED:
-                raise NotAllowed(f"{where} sets a seed, and {provider.NAME} takes none. Leave it "
+                raise NotAllowed(f"{where} sets a seed, and {setup['api_provider']} takes none. Leave it "
                                  "out; use sample_index to ask the same thing again.")  # fmt: skip
             why_not = provider.unsendable(body)
             if why_not:
-                raise NotAllowed(f"{where} cannot be sent to {provider.NAME}: {why_not}.")
+                raise NotAllowed(f"{where} cannot be sent to {setup['api_provider']}: {why_not}.")
             # sample_index is part of what a request is: asking the same thing a second
             # time on purpose is a second request, not a cache hit.
             digest = _sha({"setup": setup_hash, "params": params, "body": body,
