@@ -50,10 +50,11 @@ spec:
                 secretKeyRef:
                   name: belt-db-app
                   key: uri
-            # The dev bot, and the name it knows this belt by. Taps addressed to any
+            # The approval bot (there is one, shared with production), and the name it knows
+            # this belt by. Taps addressed to any
             # other name are refused.
             - name: BELT_BOT_URL
-              value: http://rtfc.rtfc-dev.svc:8000
+              value: http://rtfc.rtfc.svc:8000
             - name: BELT_CALLER_NAME
               value: belt-dev
             # The break-glass page at /panel. On dev it has no Ingress: reach it with

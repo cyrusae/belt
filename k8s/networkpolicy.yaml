@@ -17,7 +17,7 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: rtfc-dev
+              kubernetes.io/metadata.name: rtfc
       ports:
         - port: 8000
           protocol: TCP
@@ -44,7 +44,7 @@ spec:
     - to:  # the approval bot
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: rtfc-dev
+              kubernetes.io/metadata.name: rtfc
       ports:
         - port: 8000
           protocol: TCP

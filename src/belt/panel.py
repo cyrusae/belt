@@ -198,21 +198,53 @@ def _now(conn) -> str:
     return "".join(html)
 
 
+RUN_WORDS = {
+    "finished": "finished", "paused_failures": "paused after repeated failures",
+    "stopped_allocation": "stopped at its lot's budget", "stopped_ceiling": "stopped at the plan's ceiling",
+    "plan_paused": "stopped: plan paused", "plan_cancelled": "stopped: plan cancelled",
+    "lot_halted": "stopped: lot halted", "lot_paused": "stopped: lot paused",
+    "submitted": "batch at the provider", "running": "sending", "interrupted": "interrupted",
+    "crashed": "failed inside belt", "submit_refused": "batch refused by the provider",
+}  # fmt: skip
+
+
+def _decision(kind, trigger, status, plan_id, who) -> str:
+    by = f" by {who}" if who else ""
+    plan = f"plan {plan_id}" if plan_id else ""
+    if kind == "plan":
+        said = "started under a grant" if trigger == "under_grant" else status
+        return f"Plan {plan_id} {said}{by}"
+    if kind == "pause":
+        what = "hold on" if trigger == "hold_point" else "paused lot in"
+        answer = {"approved": "carried on", "denied": "ended", "pending": "waiting for you",
+                  "cancelled": "closed"}.get(status, status)  # fmt: skip
+        return f"Question about a {what} {plan}: {answer}{by}"
+    if kind == "grant":
+        return f"Grant {status}{by}"
+    return f"Protocol registration {status}{by}"
+
+
 def _recent(conn) -> str:
-    rows = conn.execute(
-        "(SELECT COALESCE(u.ended_at, u.started_at) AS at, 'run ' || u.id || ' of ' || o.slug "
-        " || ': ' || COALESCE(u.state, '?') AS what FROM run u JOIN lot l ON l.id = u.lot_id "
-        ' JOIN "order" o ON o.id = l.order_id WHERE u.plan_id IS NOT NULL '
-        " AND COALESCE(u.ended_at, u.started_at) IS NOT NULL ORDER BY 1 DESC LIMIT 12) "
-        "UNION ALL (SELECT COALESCE(r.decided_at, r.requested_at), r.kind || ' ' || "
-        " COALESCE('for plan ' || r.plan_id, '') || ': ' || r.status || "
-        " COALESCE(' by ' || r.approver_name, '') FROM approval_request r "
-        " ORDER BY 1 DESC LIMIT 12) ORDER BY 1 DESC LIMIT 18"
+    runs = conn.execute(
+        "SELECT COALESCE(u.ended_at, u.started_at), u.id, o.slug, u.state FROM run u "
+        'JOIN lot l ON l.id = u.lot_id JOIN "order" o ON o.id = l.order_id '
+        "WHERE u.plan_id IS NOT NULL AND COALESCE(u.ended_at, u.started_at) IS NOT NULL "
+        "ORDER BY 1 DESC LIMIT 12"
     ).fetchall()
+    asks = conn.execute(
+        "SELECT COALESCE(decided_at, requested_at), kind, trigger, status, plan_id, "
+        "CASE WHEN decided_via IN ('discord') THEN approver_name END FROM approval_request "
+        "ORDER BY 1 DESC LIMIT 12"
+    ).fetchall()
+    rows = [(at, f"Run {run_id} of {slug}: {RUN_WORDS.get(state, state or 'unknown')}")
+            for at, run_id, slug, state in runs]  # fmt: skip
+    rows += [(at, _decision(kind, trigger, status, plan_id, who))
+             for at, kind, trigger, status, plan_id, who in asks]  # fmt: skip
+    rows.sort(key=lambda r: r[0], reverse=True)
     if not rows:
         return ""
     lines = "".join(f"<tr><td><small>{at:%m-%d %H:%M}</small></td><td>{escape(what)}</td></tr>"
-                    for at, what in rows)  # fmt: skip
+                    for at, what in rows[:18])  # fmt: skip
     return f"<h2>Lately (times in UTC)</h2><table>{lines}</table>"
 
 
