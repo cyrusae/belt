@@ -177,6 +177,6 @@ uv run python -m tests.hostile --list
 uv run python -m tests.hostile --port 8666 --scenario drip_body
 ```
 
-## Licence
+## Licence and citing
 
-Apache License 2.0. See `LICENSE`.
+Apache License 2.0; see `LICENSE` and `NOTICE`. To cite belt, use `CITATION.cff` (GitHub's "Cite this repository" button reads it).
