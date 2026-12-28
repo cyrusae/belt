@@ -49,7 +49,7 @@
   "total_cost_usd": 0.0,
   "extra": {
     "modal": {
-      "base_url": "https://cyrusae--vllm-qwen-qwen2-5-7b-instruct-serve.us-east.modal.run/v1",
+      "base_url": "https://example--vllm-qwen-qwen2-5-7b-instruct-serve.modal.run/v1",
       "served_model": {
         "id": "Qwen/Qwen2.5-7B-Instruct",
         "root": "Qwen/Qwen2.5-7B-Instruct",

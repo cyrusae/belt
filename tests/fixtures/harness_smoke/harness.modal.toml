@@ -5,7 +5,7 @@ checkpoint_usd = 0.5
 cold_start_s = 120
 scaledown_s = 180
 [modal.endpoints]
-"Qwen/Qwen2.5-7B-Instruct" = "https://cyrusae--vllm-qwen-qwen2-5-7b-instruct-serve.us-east.modal.run/v1"
+"Qwen/Qwen2.5-7B-Instruct" = "https://example--vllm-qwen-qwen2-5-7b-instruct-serve.modal.run/v1"
 [modal.revisions]
 "Qwen/Qwen2.5-7B-Instruct" = "a09a35458c702b33eeacc393d103063234e8bc28"
 [modal.gpus]
