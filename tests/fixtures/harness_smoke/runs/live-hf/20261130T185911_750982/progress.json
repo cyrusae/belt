@@ -8,5 +8,5 @@
   "last_error": "RateLimitError: Error code: 429 - Provider returned error",
   "state": "finished",
   "heartbeat": "2026-11-30T18:59:36.303+00:00",
-  "run_dir": "/Users/watcher/GitHere/2026-hf-hackathon/harness/live_smoke/runs/live-hf/20261130T185911_750982"
+  "run_dir": "/work/harness/live_smoke/runs/live-hf/20261130T185911_750982"
 }

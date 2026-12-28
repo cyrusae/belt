@@ -9,5 +9,5 @@
   "state": "finished",
   "status": "completed",
   "heartbeat": "2026-12-03T06:12:11.799+00:00",
-  "run_dir": "/Users/watcher/GitHere/2026-hf-hackathon/harness/live_smoke/runs/live-anthropic-sync/20261203T061211_445031"
+  "run_dir": "/work/harness/live_smoke/runs/live-anthropic-sync/20261203T061211_445031"
 }

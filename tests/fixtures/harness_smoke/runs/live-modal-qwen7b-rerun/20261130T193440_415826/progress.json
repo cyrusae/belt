@@ -9,5 +9,5 @@
   "state": "finished",
   "status": "completed",
   "heartbeat": "2026-11-30T19:34:41.739+00:00",
-  "run_dir": "/Users/watcher/GitHere/2026-hf-hackathon/harness/live_smoke/runs/live-modal-qwen7b-rerun/20261130T193440_415826"
+  "run_dir": "/work/harness/live_smoke/runs/live-modal-qwen7b-rerun/20261130T193440_415826"
 }
