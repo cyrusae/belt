@@ -71,6 +71,7 @@ dependencies = [
     { name = "mcp" },
     { name = "opentelemetry-api" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "uvicorn" },
 ]
 
@@ -101,6 +102,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-fastapi", marker = "extra == 'otel'", specifier = ">=0.67b2" },
     { name = "opentelemetry-instrumentation-psycopg", marker = "extra == 'otel'", specifier = ">=0.67b2" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.10" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.9" },
     { name = "uvicorn", specifier = ">=0.57" },
 ]
 provides-extras = ["otel"]

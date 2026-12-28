@@ -170,3 +170,95 @@ def test_with_no_database_it_says_so_plainly(page, monkeypatch):
     monkeypatch.setenv("BELT_DSN", "postgresql://belt:belt@127.0.0.1:1/belt")
     seen = page.get("/panel")
     assert seen.status_code == 503 and "cannot read its database" in seen.text
+
+
+# ---- Cloudflare Access ----------------------------------------------------------------------
+
+TEAM, AUD = "example-team", "a" * 64
+
+
+@pytest.fixture
+def access(page, monkeypatch):
+    """The page with Access switched on, and a way to make tokens as Cloudflare would."""
+    import time
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    ours, theirs = (rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in "ab")
+    monkeypatch.setenv("BELT_PANEL_ACCESS_TEAM", TEAM)
+    monkeypatch.setenv("BELT_PANEL_ACCESS_AUD", AUD)
+    monkeypatch.setattr(panel, "_keys", (time.monotonic(), {"k1": ours.public_key()}))
+
+    def token(key=ours, kid="k1", **change):
+        claims = {"aud": [AUD], "iss": f"https://{TEAM}.cloudflareaccess.com",
+                  "iat": int(time.time()), "exp": int(time.time()) + 600,
+                  "email": "owner@example.com", **change}  # fmt: skip
+        claims = {k: v for k, v in claims.items() if v is not None}
+        return jwt.encode(claims, key, algorithm="RS256", headers={"kid": kid})
+
+    token.other_key = theirs
+    return token
+
+
+def test_with_access_on_only_a_request_cloudflare_signed_gets_in(page, access):
+    import time
+
+    import jwt
+
+    assert page.get("/panel").status_code == 403  # reached the pod some other way
+    good = {"Cf-Access-Jwt-Assertion": access()}
+    assert page.get("/panel", headers=good).status_code == 200
+    page.cookies.set("CF_Authorization", access())  # a browser carries it as a cookie too
+    assert page.get("/panel").status_code == 200
+    page.cookies.clear()
+
+    refused = {
+        "signed by someone else": access(key=access.other_key),
+        "for another application": access(aud=["b" * 64]),
+        "from another team": access(iss="https://other.cloudflareaccess.com"),
+        "expired": access(exp=int(time.time()) - 10),
+        "no expiry at all": access(exp=None),
+        "not a token": "hello",
+        "unsigned": jwt.encode({"aud": [AUD]}, None, algorithm="none", headers={"kid": "k1"}),
+    }
+    for why, bad in refused.items():
+        got = page.get("/panel", headers={"Cf-Access-Jwt-Assertion": bad})
+        assert got.status_code == 403, why
+        assert "Plan" not in got.text, why
+    unknown = page.get("/panel", headers={"Cf-Access-Jwt-Assertion": access(kid="k9")})
+    assert unknown.status_code == 503  # a key belt has not seen: it cannot check, so no
+
+
+def test_a_stop_needs_the_sign_in_too(conn, world, page, access):  # noqa: F811
+    lot_id = lot_of(conn, 1)
+    plan_id = approve(conn, world, [lot_id])
+    body = {"do": "cancel", "plan": str(plan_id), "lot": "", "reason": "x",
+            "token": panel._token("cancel", str(plan_id))}  # fmt: skip
+    assert page.post("/panel/do", data=body).status_code == 403
+    assert page.get(f"/panel/confirm?do=cancel&plan={plan_id}").status_code == 403
+    conn.rollback()
+    assert count(conn, "SELECT status FROM plan WHERE id = %s", plan_id) == "approved"
+    done = page.post("/panel/do", data=body, headers={"Cf-Access-Jwt-Assertion": access()})
+    assert done.status_code == 200 and "cancelled" in done.text
+
+
+def test_a_half_finished_setup_is_closed_not_open(page, access, monkeypatch):
+    monkeypatch.delenv("BELT_PANEL_ACCESS_AUD")
+    got = page.get("/panel", headers={"Cf-Access-Jwt-Assertion": access()})
+    assert got.status_code == 503 and "not set up" in got.text
+    monkeypatch.setenv("BELT_PANEL_ACCESS_AUD", AUD)
+    monkeypatch.setattr(panel, "_keys", (0.0, {}))  # Cloudflare's keys cannot be had
+
+    def down(*a, **k):
+        raise panel.OutsideError("unreachable", answered=False)
+
+    monkeypatch.setattr(panel, "fetch_json", down)
+    assert page.get("/panel", headers={"Cf-Access-Jwt-Assertion": access()}).status_code == 503
+
+
+def test_the_page_can_be_narrowed_to_named_accounts(page, access, monkeypatch):
+    monkeypatch.setenv("BELT_PANEL_ACCESS_EMAILS", "owner@example.com, second@example.com")
+    assert page.get("/panel", headers={"Cf-Access-Jwt-Assertion": access()}).status_code == 200
+    other = access(email="someone@example.com")
+    assert page.get("/panel", headers={"Cf-Access-Jwt-Assertion": other}).status_code == 403
