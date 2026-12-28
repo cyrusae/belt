@@ -1,0 +1,7 @@
+belt
+Copyright 2026 Cyrus Eosphoros
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+reference/harness/ contains the code of the harness that belt replaces,
+by the same author and under the same licence.
