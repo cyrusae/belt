@@ -19,6 +19,7 @@ may have been carried out and billed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -261,6 +262,12 @@ def run_lot(lot_id: int, bot: Bot | None = None, settings: Settings | None = Non
         conn.close()  # also gives up the lot's lock
 
 
+def key_tag(key: str) -> str:
+    """A short fingerprint of a provider key, for telling runs on one key from runs on
+    another. Not the key, and not reversible."""
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
 def _lock(conn: psycopg.Connection, lot_id: int) -> bool:
     got = conn.execute("SELECT pg_try_advisory_lock(%s, %s)", (LOCK_SPACE, lot_id)).fetchone()[0]
     conn.commit()
@@ -343,9 +350,9 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
         (lot_id,),
     )
     run_id = conn.execute(
-        "INSERT INTO run (lot_id, plan_id, mode, account, started_at, state) "
-        "VALUES (%s, %s, %s, %s, now(), 'running') RETURNING id",
-        (lot_id, plan_id, mode, s.account),
+        "INSERT INTO run (lot_id, plan_id, mode, account, started_at, state, key_tag) "
+        "VALUES (%s, %s, %s, %s, now(), 'running', %s) RETURNING id",
+        (lot_id, plan_id, mode, s.account, key_tag(key)),
     ).fetchone()[0]
     conn.commit()
     _note_route(conn, run_id, setup, mode)

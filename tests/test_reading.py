@@ -114,14 +114,27 @@ def test_the_bill_check_compares_recorded_spend_with_the_providers_figure(conn, 
         raw = json.dumps({"data": {"usage": usage, "limit": 5}}).encode()
         return Hostile("ok", good=lambda path: raw)
 
+    from tests.hostile import SECRET
+
+    # A run on some other key (the dev copy's, say) is left out of the comparison.
+    conn.execute(
+        "INSERT INTO run (lot_id, plan_id, state, key_tag) SELECT lot_id, plan_id, 'finished', "
+        "'0ther000' FROM run LIMIT 1"
+    )
+    conn.execute(
+        "INSERT INTO response (request_id, run_id, status, cost_usd, cost_source) "
+        "SELECT request_id, (SELECT max(id) FROM run), 'ok', 9.0, 'reported' FROM response LIMIT 1"
+    )
+    conn.commit()
     with report(0.00004) as server:  # the lost answer was not billed
-        seen = bill.compare(conn, "k", server.url)
+        seen = bill.compare(conn, SECRET, server.url)
+        assert seen["other_runs"] == 1 and seen["other_usd"] == 9
         assert seen["agrees"] and str(seen["billed_usd"]) == "0.00004"
         assert seen["of_which_assumed_usd"] > 0 and seen["recorded_usd"] > seen["billed_usd"]
     with report(0.5) as server:  # the key was used somewhere else
-        assert not bill.compare(conn, "k", server.url)["agrees"]
+        assert not bill.compare(conn, SECRET, server.url)["agrees"]
     with report(0.00001) as server:  # belt recorded more reported cost than was billed
-        assert not bill.compare(conn, "k", server.url)["agrees"]
+        assert not bill.compare(conn, SECRET, server.url)["agrees"]
     for bad in ("free", -1, True, None):
         with report(bad) as server, pytest.raises(RuntimeError, match="no usable usage"):
-            bill.compare(conn, "k", server.url)
+            bill.compare(conn, SECRET, server.url)
