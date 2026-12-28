@@ -143,9 +143,13 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     if status != "approved":
         conn.rollback()
         return f"plan_{status}"
-    allocation = conn.execute(
-        "SELECT allocation_usd FROM plan_lot WHERE plan_id = %s AND lot_id = %s", (plan_id, lot_id)
-    ).fetchone()[0]
+    allocation, lot_state = conn.execute(
+        "SELECT allocation_usd, state FROM plan_lot WHERE plan_id = %s AND lot_id = %s",
+        (plan_id, lot_id),
+    ).fetchone()
+    if lot_state != "active":  # halted or paused by a person while this run was sending
+        conn.rollback()
+        return f"lot_{lot_state}"
     rows = conn.execute(
         "SELECT r.lot_id, COALESCE((SELECT sum(x.cost_usd::numeric) FROM response x "
         "WHERE x.run_id = r.id), 0)::numeric + r.reserved_usd FROM run r WHERE r.plan_id = %s",
@@ -208,6 +212,8 @@ STOPPED = {
     "plan_paused": "The plan was paused. Requests already sent were allowed to finish.",
     "plan_cancelled": "The plan was cancelled. Requests already sent were allowed to finish.",
     "submit_refused": "The provider refused the batch. Nothing was sent.",
+    "lot_halted": "This lot was halted. Requests already sent were allowed to finish.",
+    "lot_paused": "This lot was paused. Requests already sent were allowed to finish.",
 }  # fmt: skip
 
 

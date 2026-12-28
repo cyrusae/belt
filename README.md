@@ -22,6 +22,7 @@ What exists:
 - **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
 - **Stopping without the approval bot.** Starting needs a person's tap; stopping never needs the bot. A cancel takes effect at once, and what belt owes the channel (a notice, a card's new footer, a pause question) is kept and delivered when the bot can be reached. `python -m belt.stop` lets the owner see what could send, cancel a plan, or pause everything, with no agent.
 - **A check of each route before asking** (`src/belt/routes.py`): OpenRouter's listing says whether the pinned provider serves the model, and at what precision where it states one. That precision is recorded on the plan and on each run, since no response reports it.
+- **A break-glass page** (`src/belt/panel.py`) at `/panel`, for a phone: what is running, what it has spent, and buttons to pause everything, cancel a plan or halt a lot. It can stop anything and start nothing, shows no prompts or answers, and needs neither the bot nor an agent. Off unless `BELT_PANEL=on`; who may open it is decided by the login in front of its Ingress.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
 - **MCP tools** (`src/belt/mcp_server.py`): the same routes as tools, one per route, for agent clients that speak MCP. Start it as a command with `BELT_URL` and the agent's own `BELT_TOKEN`: `uv run python -m belt.mcp_server`.
@@ -143,6 +144,8 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 | `BELT_TAP_TOKEN` | What the bot presents when delivering a tap to `POST /approvals/taps` (rtfc's `RTFC_TAP_TOKEN_BELT`). Unset means taps are refused |
 | `BELT_CALLER_NAME` | The name rtfc knows belt by. Default `belt`. Taps addressed to another name are refused |
 | `BELT_ROUTE_CHECK` | `off` skips the check of who serves a model before a plan is posted. Default on |
+| `BELT_PANEL` | `on` serves the break-glass page at `/panel`. Default off |
+| `BELT_PANEL_HOST` | If set, the page answers only for this host name |
 | `OPENROUTER_API_KEY` | The runner's key. Give it a low credit limit on OpenRouter's side |
 
 Agents authenticate with their own tokens, made with `uv run python -m belt.clients add <name> [--write] [--project <slug>]`. A token without `--write` can only read.

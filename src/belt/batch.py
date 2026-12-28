@@ -90,7 +90,7 @@ def _set_aside(conn, run_id, plan_id, lot_id, pending: list[_Work]) -> tuple[lis
     stop = _reserve(conn, run_id, plan_id, lot_id, total)
     if stop is None:
         return pending, None
-    if stop.startswith("plan_"):
+    if stop.startswith(("plan_", "lot_")):
         return [], stop
     chosen = []
     for work in pending:

@@ -56,6 +56,10 @@ spec:
               value: http://rtfc.rtfc-dev.svc:8000
             - name: BELT_CALLER_NAME
               value: belt-dev
+            # The break-glass page at /panel. On dev it has no Ingress: reach it with
+            # `kubectl -n belt-dev port-forward svc/belt 8000` and open localhost:8000/panel.
+            - name: BELT_PANEL
+              value: "on"
             # Telemetry, the same contract as every app on the cluster: traces and
             # metrics go to Alloy, which forwards to Tempo and Prometheus.
             # OTEL_SERVICE_NAME=belt is the image default. "dev" keeps this copy out

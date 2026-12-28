@@ -18,6 +18,7 @@ from datetime import datetime
 
 import psycopg
 
+from belt import outbox
 from belt.approvals import DELIVERY, NotAllowed, _fact, _outcome, _spent
 from belt.bot import Bot, BotError
 
@@ -225,6 +226,58 @@ def _question(conn, plan_id: int, lot_id: int, trigger: str, note: str,
          json.dumps(ask)),
     )  # fmt: skip
     return request_id
+
+
+def halt_lot(conn: psycopg.Connection, bot: Bot | None, plan_id: int, lot_id: int,
+             reason: str, who: str) -> dict:  # fmt: skip
+    """End one lot under its plan, by hand, without the approval bot. The rest of the plan
+    carries on. A run of it that is sending stops before its next request. Sending the lot
+    again needs a new plan and a new approval."""
+    from belt.approvals import deliver_owed, outstanding
+
+    row = conn.execute(
+        "SELECT pl.state, p.status, p.content_hash, o.slug FROM plan_lot pl JOIN plan p "
+        'ON p.id = pl.plan_id JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
+        "WHERE pl.plan_id = %s AND pl.lot_id = %s FOR UPDATE OF pl",
+        (plan_id, lot_id),
+    ).fetchone()
+    if row is None or row[1] not in ("approved", "paused"):
+        conn.rollback()
+        raise NotAllowed(f"Lot {lot_id} is not under a live plan {plan_id}.")
+    state, _, plan_hash, slug = row
+    if state == "halted":
+        conn.rollback()
+        raise NotAllowed(f"Lot {slug} is already halted under plan {plan_id}.")
+    conn.execute(
+        "UPDATE plan_lot SET state = 'halted', state_note = %s WHERE plan_id = %s AND lot_id = %s",
+        (f"halted by {who}: {reason}"[:900], plan_id, lot_id),
+    )
+    # Any question about this lot is answered by this.
+    for (request_id,) in conn.execute(
+        "UPDATE approval_request SET status = 'denied', decided_at = now(), decided_via = %s, "
+        "note = %s WHERE plan_id = %s AND lot_id = %s AND kind = 'pause' "
+        "AND trigger = 'failures' AND status = 'pending' RETURNING id",
+        (who[:40], reason[:500], plan_id, lot_id),
+    ).fetchall():
+        outbox.owe_status(conn, request_id, "halted", "bad", f"Halted by {who}.")
+    card = conn.execute(
+        "SELECT message_id FROM approval_request WHERE plan_id = %s AND kind = 'plan' "
+        "AND message_id IS NOT NULL ORDER BY requested_at DESC LIMIT 1",
+        (plan_id,),
+    ).fetchone()
+    outbox.owe_notice(conn, plan_id, {
+        **({"reply_to": card[0]} if card else {}),
+        "request_id": f"h{plan_id}-{uuid.uuid4().hex[:12]}", "content_hash": plan_hash,
+        "title": f"Lot halted: {slug}"[:100], "status": "halted", "tone": "bad",
+        "requester": [{"label": "client", "value": who[:120], "trust": "client"}],
+        "sections": [{"provenance": "computed", "title": "Effect",
+                      "text": f"No further requests are sent for this lot under plan {plan_id}. "
+                              "The plan's other lots carry on."}],
+        "why": [{"provenance": "fresh", "text": reason[:1000]}],
+    })  # fmt: skip
+    conn.commit()
+    deliver_owed(conn, bot)
+    return outstanding(conn, plan_id)
 
 
 def handle_tap(conn: psycopg.Connection, tap: dict, row: tuple, now: datetime) -> tuple[str, dict]:
