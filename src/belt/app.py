@@ -107,6 +107,29 @@ async def _batch_loop() -> None:
         await asyncio.sleep(BATCH_CHECK_S)
 
 
+def snapshot_once() -> list[dict]:
+    """Write a snapshot of each project that has something new, into BELT_SNAPSHOT_DIR."""
+    from pathlib import Path
+
+    from belt import snapshot
+
+    with telemetry.quiet(), db.connect() as conn:
+        return snapshot.take_all(conn, Path(os.environ["BELT_SNAPSHOT_DIR"]))
+
+
+async def _snapshot_loop() -> None:
+    every_s = 60 * float(os.environ.get("BELT_SNAPSHOT_EVERY_MIN", "1440"))
+    while True:
+        try:
+            done = await asyncio.to_thread(snapshot_once)
+            for d in done:
+                if d["written"]:
+                    log.info("snapshot of %s written: %s bytes", d["project"], d["bytes"])
+        except Exception:
+            log.exception("writing snapshots failed")
+        await asyncio.sleep(max(every_s, 60))
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_: FastAPI):
     # Without a bot there is nothing to ask and so nothing to expire.
@@ -114,8 +137,12 @@ async def lifespan(_: FastAPI):
     if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
         task = asyncio.create_task(_expiry_loop())
     batches = asyncio.create_task(_batch_loop())
+    snapshots = asyncio.create_task(_snapshot_loop()) if os.environ.get(
+        "BELT_SNAPSHOT_DIR") else None  # fmt: skip
     yield
     batches.cancel()
+    if snapshots:
+        snapshots.cancel()
     if task:
         task.cancel()
 
