@@ -3,6 +3,8 @@ name = "belt"
 version = "0.0.1"
 description = "Run router and archive for LLM API batch runs (successor to harness)."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [
     { name = "Cyrus", email = "86699936+cyrusae@users.noreply.github.com" }
 ]
