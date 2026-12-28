@@ -8,14 +8,24 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
 WORKDIR /app
 # Dependencies first, so code edits reuse this layer from the builder's cache.
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --extra otel --no-install-project
 COPY src ./src
 # The schema, applied by `python -m belt.db` before the service starts.
 COPY migrations ./migrations
-RUN uv sync --frozen --no-dev
+RUN uv sync --frozen --no-dev --extra otel
 
 RUN useradd --uid 1000 --no-create-home belt
 USER 1000
 EXPOSE 8000
 
-CMD ["uvicorn", "belt.app:app", "--host", "0.0.0.0", "--port", "8000"]
+# Telemetry, per the cluster's contract (cyrusae/infra components/otel): started under
+# opentelemetry-instrument, which reads the OTEL_* variables the manifest sets. With no
+# OTEL_EXPORTER_OTLP_ENDPOINT it exports to localhost and quietly fails, which is harmless.
+# Logs stay on stdout as JSON for Alloy to tail.
+ENV OTEL_SERVICE_NAME=belt OTEL_LOGS_EXPORTER=none BELT_LOG_FORMAT=json \
+    OTEL_PYTHON_FASTAPI_EXCLUDED_URLS="healthz" \
+    OTEL_PYTHON_ASGI_EXCLUDE_SPANS="send,receive" \
+    OTEL_SEMCONV_STABILITY_OPT_IN=http
+
+CMD ["opentelemetry-instrument", "uvicorn", "belt.app:app", "--host", "0.0.0.0", \
+     "--port", "8000", "--no-access-log"]

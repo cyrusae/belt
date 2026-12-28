@@ -11,8 +11,17 @@ dependencies = [
     "fastapi>=0.168",
     "httpx2>=2.18.1",
     "mcp>=2.4.1",
+    "opentelemetry-api>=1.46.2",
     "psycopg[binary]>=3.3.10",
     "uvicorn>=0.57",
+]
+
+[project.optional-dependencies]
+otel = [
+    "opentelemetry-distro>=0.67b2",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.2",
+    "opentelemetry-instrumentation-fastapi>=0.67b2",
+    "opentelemetry-instrumentation-psycopg>=0.67b2",
 ]
 
 [build-system]
@@ -22,6 +31,7 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "httpx2>=2.18",
+    "opentelemetry-sdk>=1.46.2",
     "pytest>=9.2",
     "ruff>=0.17",
 ]

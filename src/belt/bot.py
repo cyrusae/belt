@@ -10,6 +10,7 @@ import os
 import re
 from typing import Protocol
 
+from belt import telemetry
 from belt.outside import OutsideError, fetch_json, shown
 
 DEADLINE_S = 15.0  # for one whole exchange, however slowly the answer arrives
@@ -61,16 +62,22 @@ class HttpBot:
         the first card instead of posting a second (rtfc docs/CONTRACT.md)."""
         headers = {"Authorization": f"Bearer {self.token}"}
         last = 1 if retry else 0
-        for attempt in range(last + 1):
-            try:
-                return fetch_json(method, self.base_url + path, deadline_s=DEADLINE_S,
-                                  headers=headers, body=body, transport=self.transport,
-                                  empty_ok=empty_ok)  # fmt: skip
-            except OutsideError as error:
-                # Any answer ends it: a 5xx from rtfc is not retried (it may have removed
-                # a half-posted card, and the retry is built for lost answers).
-                if error.answered or attempt == last:
-                    raise BotError(f"approval bot {error}", error.status) from error
+        operation = path.rstrip("/").rsplit("/", 1)[-1]  # asks, notices, preview, status, thread
+        url = self.base_url + path
+        with telemetry.bot_span(operation, method, url, headers) as result:
+            for attempt in range(last + 1):
+                try:
+                    answer = fetch_json(method, url, deadline_s=DEADLINE_S, headers=headers,
+                                        body=body, transport=self.transport, empty_ok=empty_ok)  # fmt: skip
+                    result["outcome"] = "ok"
+                    return answer
+                except OutsideError as error:
+                    # Any answer ends it: a 5xx from rtfc is not retried (it may have removed
+                    # a half-posted card, and the retry is built for lost answers).
+                    if error.answered or attempt == last:
+                        result["outcome"] = (f"refused_{error.status}" if error.status
+                                             else "unusable" if error.answered else "no_answer")  # fmt: skip
+                        raise BotError(f"approval bot {error}", error.status) from error
         raise AssertionError("unreachable")
 
     def post_ask(self, ask: dict) -> dict:

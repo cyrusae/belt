@@ -31,7 +31,7 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import checkpoints, db, prices
+from belt import checkpoints, db, prices, telemetry
 from belt.approvals import NotAllowed, start_refusal
 from belt.bot import Bot, BotError
 from belt.outside import OutsideError, fetch_json
@@ -164,7 +164,7 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     return None
 
 
-def _record(conn: psycopg.Connection, run_id: int, work: _Work) -> bool:
+def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "sync") -> bool:
     """Store every try, release the money set aside, and say whether the request is answered."""
     response_id = None
     for t in work.tries:
@@ -184,6 +184,7 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work) -> bool:
              t.get("served_by"), t.get("served_model"), t.get("service_tier"), t["started_at"],
              t["ended_at"], t["attempt"], json.dumps(extra, ensure_ascii=False)),
         ).fetchone()[0]  # fmt: skip
+        telemetry.tried("openrouter", mode, t["status"], t["cost_usd"])
     ok = bool(work.tries) and work.tries[-1]["status"] == "ok"
     for lot_item_id in work.lot_item_ids:
         conn.execute(
@@ -229,7 +230,14 @@ def run_lot(lot_id: int, bot: Bot | None = None, settings: Settings | None = Non
         if started is not None:
             started.set_result(run_id)
         try:
-            return _carry_out(conn, run_id, lot_id, bot, s, ctx)
+            with telemetry.run_span(lot_id) as span:
+                summary = _carry_out(conn, run_id, lot_id, bot, s, ctx)
+                for key in ("run_id", "plan_id", "state", "ok", "error", "cached", "requests_sent"):
+                    if summary.get(key) is not None:
+                        span.set_attribute(f"belt.{key}", summary[key])
+                span.set_attribute("belt.mode", ctx["mode"])
+            telemetry.RUNS_ENDED.add(1, {"mode": ctx["mode"], "state": summary["state"]})
+            return summary
         except BaseException as error:
             conn.rollback()
             # A run with a batch at the provider keeps its state and its money set aside:
@@ -370,7 +378,7 @@ def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) ->
                         "error": f"belt failed reading the answer: {type(crash).__name__}",
                         "cost_usd": work.worst, "started_at": now, "ended_at": now,
                         "cost_source": "assumed worst case: answer unusable"})  # fmt: skip
-                if _record(conn, run_id, work):
+                if _record(conn, run_id, work, ctx["mode"]):
                     failures_in_a_row = 0
                 else:
                     failures_in_a_row += 1

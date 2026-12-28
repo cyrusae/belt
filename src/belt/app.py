@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import api, approvals, db, runner
+from belt import api, approvals, db, runner, telemetry
 
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_000_000
@@ -87,6 +87,7 @@ async def lifespan(_: FastAPI):
         task.cancel()
 
 
+telemetry.setup_logging()
 app = FastAPI(title="belt", version=version("belt"), lifespan=lifespan)
 app.include_router(api.router)
 
@@ -185,7 +186,16 @@ def _from_bot(
 @app.post("/approvals/taps", dependencies=[Depends(_from_bot)])
 def approvals_tap(tap: Tap) -> dict:
     """Apply a tap and answer with what the card should now show."""
+    telemetry.annotate(request_id=tap.request_id, action=tap.action)
     if tap.caller != os.environ.get("BELT_CALLER_NAME", "belt"):
+        telemetry.TAPS.add(1, {"result": "wrong_caller"})
         raise HTTPException(403, "This tap is addressed to another caller.")
     with db.connect() as conn:
-        return approvals.handle_tap(conn, tap.model_dump())
+        outcome = approvals.handle_tap(conn, tap.model_dump())
+        result = conn.execute(
+            "SELECT result FROM approval_tap WHERE request_id = %s ORDER BY id DESC LIMIT 1",
+            (tap.request_id,),
+        ).fetchone()
+    telemetry.annotate(result=result and result[0], status=outcome.get("status"))
+    telemetry.TAPS.add(1, {"result": result[0] if result else "unrecorded"})
+    return outcome
