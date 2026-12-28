@@ -1,0 +1,13 @@
+{
+  "total": 1,
+  "done": 1,
+  "errors": 0,
+  "cached": 0,
+  "spend_usd": 1.44e-05,
+  "est_remaining_usd": 0.0,
+  "last_error": null,
+  "state": "finished",
+  "status": "completed",
+  "heartbeat": "2026-12-03T06:12:29.760+00:00",
+  "run_dir": "/work/harness/live_smoke/runs/live-anthropic-think-low/20261203T061228_865690"
+}

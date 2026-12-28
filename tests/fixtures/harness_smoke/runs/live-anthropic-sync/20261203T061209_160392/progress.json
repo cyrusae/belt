@@ -1,0 +1,13 @@
+{
+  "total": 2,
+  "done": 2,
+  "errors": 0,
+  "cached": 0,
+  "spend_usd": 8.8e-06,
+  "est_remaining_usd": 0.0,
+  "last_error": null,
+  "state": "finished",
+  "status": "completed",
+  "heartbeat": "2026-12-03T06:12:10.133+00:00",
+  "run_dir": "/work/harness/live_smoke/runs/live-anthropic-sync/20261203T061209_160392"
+}

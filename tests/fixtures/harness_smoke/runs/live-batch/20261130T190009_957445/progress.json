@@ -1,0 +1,12 @@
+{
+  "total": 2,
+  "done": 2,
+  "errors": 0,
+  "cached": 2,
+  "spend_usd": 0.0,
+  "est_remaining_usd": 0.0,
+  "last_error": null,
+  "state": "finished",
+  "heartbeat": "2026-11-30T19:00:10.167+00:00",
+  "run_dir": "/work/harness/live_smoke/runs/live-batch/20261130T190009_957445"
+}

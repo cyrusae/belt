@@ -1,0 +1,24 @@
+{
+  "total": 2,
+  "done": 2,
+  "errors": 0,
+  "cached": 0,
+  "spend_usd": 4.4e-06,
+  "est_remaining_usd": 0.0,
+  "last_error": null,
+  "batch_ids": [],
+  "batch_status": {
+    "msgbatch_019jTpGBvc1zdTwhFX6FTbmg": "ended"
+  },
+  "batch_request_counts": {
+    "canceled": 0,
+    "errored": 0,
+    "expired": 0,
+    "processing": 0,
+    "succeeded": 2
+  },
+  "state": "finished",
+  "status": "completed",
+  "heartbeat": "2026-12-03T06:13:40.336+00:00",
+  "run_dir": "/work/harness/live_smoke/runs/live-anthropic-batch/20261203T061237_375765"
+}
