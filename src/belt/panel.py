@@ -9,10 +9,22 @@ no route here that could do one: starting stays a tap through the approval bot.
 
 It shows counts and money, never a prompt or an answer.
 
-Who may see it is decided outside belt, by the login in front of the Ingress (tinyauth).
-belt adds what it can: the page is off unless BELT_PANEL=on; with BELT_PANEL_HOST set it
-answers only for that host; a stop needs a second step, a reason, and a token that binds
-it to this page and expires; and a request that says it came from another site is refused.
+Who may see it: Cloudflare Access signs the person in, and belt checks that sign-in
+itself on every request. Access puts a signed token on each request it lets through;
+belt verifies the signature against Cloudflare's published keys, and that the token was
+issued for this page (its audience tag) by this team and has not expired. So a request
+that reaches the pod without going through Access, from the home network for instance,
+is refused: the address being reachable is not enough.
+
+Settings: BELT_PANEL=on switches the page on. BELT_PANEL_ACCESS_TEAM is the Cloudflare
+team name and BELT_PANEL_ACCESS_AUD the Access application's audience tag; with a team
+set and no tag the page refuses everyone, so a half-finished setup is closed, not open.
+BELT_PANEL_ACCESS_EMAILS optionally narrows it to listed addresses. With no team set
+(the dev copy, reached by port-forward) there is no sign-in check. BELT_PANEL_HOST makes
+the page answer only for that host name.
+
+On top of that, a stop needs a second step, a reason, and a token that binds it to this
+page and expires, and a request that says it came from another site is refused.
 """
 
 from __future__ import annotations
@@ -25,6 +37,7 @@ import time
 from html import escape
 from urllib.parse import parse_qs
 
+import jwt
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
@@ -59,6 +72,54 @@ a.btn.quiet,button.quiet{background:#111;color:#eee}h2{border-color:#444}}
 """
 
 
+_keys: tuple[float, dict] = (0.0, {})  # when fetched, and Cloudflare's keys by key id
+KEYS_FOR_S = 3600
+
+
+def _access_keys(team: str) -> dict:
+    """Cloudflare's signing keys for this team, fetched at most hourly. If they cannot be
+    fetched, the last ones are kept; with none at all nobody can be let in."""
+    global _keys
+    if time.monotonic() - _keys[0] < KEYS_FOR_S and _keys[1]:
+        return _keys[1]
+    try:
+        found = fetch_json("GET", f"https://{team}.cloudflareaccess.com/cdn-cgi/access/certs",
+                           deadline_s=5.0).get("keys")  # fmt: skip
+        keys = {k["kid"]: jwt.PyJWK(k).key for k in found if isinstance(k, dict) and k.get("kid")}
+    except (OutsideError, jwt.PyJWTError, TypeError, KeyError):
+        return _keys[1]
+    if keys:
+        _keys = (time.monotonic(), keys)
+    return _keys[1]
+
+
+def _signed_in(request: Request) -> None:
+    """Refuse unless Cloudflare Access let this request through, for this page."""
+    team = os.environ.get("BELT_PANEL_ACCESS_TEAM")
+    if not team:
+        return  # no sign-in configured: the dev copy, reached by port-forward
+    audience = os.environ.get("BELT_PANEL_ACCESS_AUD")
+    if not audience:
+        raise HTTPException(503, "The panel's sign-in is not set up (no audience tag).")
+    token = (request.headers.get("cf-access-jwt-assertion")
+             or request.cookies.get("CF_Authorization"))  # fmt: skip
+    if not token:
+        raise HTTPException(403, "Open this page through Cloudflare Access.")
+    try:
+        key = _access_keys(team).get(jwt.get_unverified_header(token).get("kid"))
+        if key is None:
+            raise HTTPException(503, "belt cannot check Cloudflare's sign-in right now.")
+        claims = jwt.decode(token, key, algorithms=["RS256"], audience=audience,
+                            issuer=f"https://{team}.cloudflareaccess.com",
+                            options={"require": ["exp", "iat", "aud", "iss"]})  # fmt: skip
+    except jwt.PyJWTError:
+        raise HTTPException(403, "That sign-in is not valid for this page.") from None
+    allowed = [e.strip().lower() for e in
+               os.environ.get("BELT_PANEL_ACCESS_EMAILS", "").split(",") if e.strip()]  # fmt: skip
+    if allowed and str(claims.get("email", "")).lower() not in allowed:
+        raise HTTPException(403, "That account may not use this page.")
+
+
 def _guard(request: Request) -> None:
     if os.environ.get("BELT_PANEL", "off") != "on":
         raise HTTPException(404)
@@ -67,6 +128,7 @@ def _guard(request: Request) -> None:
         seen = request.headers.get("x-forwarded-host") or request.headers.get("host") or ""
         if seen.split(":")[0].lower() != host.lower():
             raise HTTPException(404)
+    _signed_in(request)
 
 
 def _token(action: str, target: str, moment: int | None = None) -> str:

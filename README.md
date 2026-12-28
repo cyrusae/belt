@@ -22,7 +22,7 @@ What exists:
 - **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
 - **Stopping without the approval bot.** Starting needs a person's tap; stopping never needs the bot. A cancel takes effect at once, and what belt owes the channel (a notice, a card's new footer, a pause question) is kept and delivered when the bot can be reached. `python -m belt.stop` lets the owner see what could send, cancel a plan, or pause everything, with no agent.
 - **A check of each route before asking** (`src/belt/routes.py`): OpenRouter's listing says whether the pinned provider serves the model, and at what precision where it states one. That precision is recorded on the plan and on each run, since no response reports it.
-- **A break-glass page** (`src/belt/panel.py`) at `/panel`, for a phone: what is running, what it has spent, and buttons to pause everything, cancel a plan or halt a lot. It can stop anything and start nothing, shows no prompts or answers, and needs neither the bot nor an agent. Off unless `BELT_PANEL=on`; who may open it is decided by the login in front of its Ingress.
+- **A break-glass page** (`src/belt/panel.py`) at `/panel`, for a phone: what is running, what it has spent, and buttons to pause everything, cancel a plan or halt a lot. It can stop anything and start nothing, shows no prompts or answers, and needs neither the bot nor an agent. Off unless `BELT_PANEL=on`. In production Cloudflare Access signs you in, and belt checks that sign-in itself on every request, so reaching the address some other way is not enough.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
 - **MCP tools** (`src/belt/mcp_server.py`): the same routes as tools, one per route, for agent clients that speak MCP. Start it as a command with `BELT_URL` and the agent's own `BELT_TOKEN`: `uv run python -m belt.mcp_server`.
@@ -146,6 +146,9 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 | `BELT_ROUTE_CHECK` | `off` skips the check of who serves a model before a plan is posted. Default on |
 | `BELT_PANEL` | `on` serves the break-glass page at `/panel`. Default off |
 | `BELT_PANEL_HOST` | If set, the page answers only for this host name |
+| `BELT_PANEL_ACCESS_TEAM` | The Cloudflare Access team name. Set: every request to the page must carry a sign-in Access issued. Unset (the dev copy): no sign-in check |
+| `BELT_PANEL_ACCESS_AUD` | The Access application's audience tag. With a team set and this missing, the page refuses everyone |
+| `BELT_PANEL_ACCESS_EMAILS` | Optional: only these addresses, comma-separated |
 | `OPENROUTER_API_KEY` | The runner's key. Give it a low credit limit on OpenRouter's side |
 
 Agents authenticate with their own tokens, made with `uv run python -m belt.clients add <name> [--write] [--project <slug>]`. A token without `--write` can only read.
