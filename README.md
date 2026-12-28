@@ -98,6 +98,18 @@ curl localhost:8000/healthz  # {"status":"ok"}
 
 The schema is brought up to date each time the pod starts. To run a belt command against the dev database: `kubectl -n belt-dev exec deploy/belt -c belt -- python -m belt.clients add <name> --write`.
 
+### Releasing to production
+
+Production runs from cyrusae/infra (`apps/belt`), which pins an image by belt's commit. From a clean checkout of the commit to release:
+
+```sh
+TAG=$(git rev-parse --short HEAD)
+docker buildx build --builder babbage --platform linux/amd64 \
+  -t registry.dawnfire.casa/belt:$TAG --push .
+```
+
+Then set `newTag` in infra's `apps/belt/kustomization.yaml` to `$TAG` and merge. The pod applies any new migrations before the service starts.
+
 rtfc's own `skaffold dev` also forwards to localhost:8000, so run only one of the two in the foreground, or change one port.
 
 The nodes pull from the registry with the credentials in `/etc/rancher/k3s/registries.yaml` (the `k3s_registry` Ansible role), so the manifests need no image pull secret.
