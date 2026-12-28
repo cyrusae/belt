@@ -56,6 +56,18 @@ spec:
               value: http://rtfc.rtfc-dev.svc:8000
             - name: BELT_CALLER_NAME
               value: belt-dev
+            # Telemetry, the same contract as every app on the cluster: traces and
+            # metrics go to Alloy, which forwards to Tempo and Prometheus.
+            # OTEL_SERVICE_NAME=belt is the image default. "dev" keeps this copy out
+            # of production's alerts.
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://alloy.monitoring.svc.cluster.local:4318
+            - name: OTEL_EXPORTER_OTLP_PROTOCOL
+              value: http/protobuf
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: deployment.environment.name=dev
+            - name: OTEL_TRACES_SAMPLER
+              value: parentbased_always_on
           # BELT_BOT_TOKEN, BELT_TAP_TOKEN and, to send anything, OPENROUTER_API_KEY.
           # Made by hand (k8s/secret.example.yaml). Without it belt runs but cannot ask
           # for approval, accept taps or send requests.

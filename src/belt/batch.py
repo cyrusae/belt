@@ -167,7 +167,7 @@ def _unknown(conn, run_id, works, key, why: str, started) -> None:
             "error": f"batch submit: {why}", "cost_usd": work.worst,
             "cost_source": "assumed worst case: answer unusable",
             "started_at": started, "ended_at": datetime.now(UTC)}, key))  # fmt: skip
-        _record(conn, run_id, work)
+        _record(conn, run_id, work, "batch")
 
 
 def _poll(conn, run_id, s, base, headers, part, parts) -> dict:
@@ -289,6 +289,6 @@ def _collect(conn, run_id, s, ctx, base, headers, part, parts, todo) -> None:
             t["flags"].append("cost_above_worst_case")
         t.update(attempt=1, started_at=started, ended_at=now)
         work.tries = [_clean(t, ctx["key"])]
-        _record(conn, run_id, work)
+        _record(conn, run_id, work, "batch")
     part.update(collected=True, cost_usd=None if total is None else str(total))
     _save(conn, run_id, parts)
