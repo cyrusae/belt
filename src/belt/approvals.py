@@ -529,7 +529,7 @@ def _mark_superseded(conn: psycopg.Connection, bot: Bot, old_plan: int, by: str)
     ).fetchall()
     conn.execute(
         "UPDATE plan SET status = 'superseded' WHERE id = %s AND status NOT IN "
-        "('denied', 'cancelled', 'expired')",
+        "('denied', 'cancelled', 'expired', 'completed')",
         (old_plan,),
     )
     conn.commit()
@@ -909,7 +909,7 @@ def cancel_plan(conn: psycopg.Connection, bot: Bot | None, plan_id: int, reason:
     if row is None:
         conn.rollback()
         raise NotAllowed(f"There is no plan {plan_id}.")
-    if row[0] in ("cancelled", "denied", "expired", "superseded"):
+    if row[0] in ("cancelled", "denied", "expired", "superseded", "completed"):
         conn.rollback()
         raise NotAllowed(f"Plan {plan_id} is already {row[0]}.")
     requests = conn.execute(
@@ -1009,6 +1009,9 @@ def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[b
         return False, (f"Lot {lot_id} is not in any plan. Create a plan that lists it and "
                        "request approval.")  # fmt: skip
     live = [r for r in rows if r[1] in ("approved", "paused")]
+    if not live and rows[0][1] == "completed":
+        return False, (f"Plan {rows[0][0]} is completed: nothing was left to send under it. "
+                       f"Sending lot {lot_id} again needs a new plan and a new approval.")  # fmt: skip
     if not live:
         states = ", ".join(f"plan {r[0]} is {r[1]}" for r in rows[:3])
         return False, (f"No approved plan covers lot {lot_id} ({states}). Only a person can "

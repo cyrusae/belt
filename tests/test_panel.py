@@ -45,7 +45,7 @@ def test_the_page_is_off_unless_switched_on_and_answers_only_for_its_host(page, 
 
 def test_it_shows_what_is_running_and_what_it_cost_but_never_an_answer(conn, world, page):  # noqa: F811
     lot_id = lot_of(conn, 3)
-    plan_id = approve(conn, world, [lot_id])
+    plan_id = approve(conn, world, [lot_id, lot_of(conn, 2, order="later")])  # one lot unsent
     with Hostile("ok", good=provider_good) as server:
         go(server, lot_id)
     conn.execute(
@@ -116,8 +116,11 @@ def test_pause_everything_and_halting_one_lot(conn, world, page):  # noqa: F811
     with Hostile("ok", good=provider_good) as server:
         with pytest.raises(approvals.NotAllowed, match="was halted"):
             go(server, a)
+        assert "already halted" in press(page, "halt", plan=plan_id, lot=a).text
         assert go(server, b)["ok"] == 2  # the rest of the plan carries on
-    assert "already halted" in press(page, "halt", plan=plan_id, lot=a).text
+    # Every lot is now sealed or halted, so the plan is completed and nothing is left to stop.
+    assert "is not under a live plan" in press(page, "halt", plan=plan_id, lot=a).text
+    plan_id = approve(conn, world, [lot_of(conn, 2, order="c")], ceiling=6)
 
     paused = press(page, "pause-all")
     assert f"Paused plan(s) {plan_id}" in paused.text
