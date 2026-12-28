@@ -1,0 +1,312 @@
+"""Log probabilities and token ids: how they are kept, and how much room they take.
+
+A lot asks for them in its params (`logprobs`, `top_logprobs`, `return_token_ids`). They
+can be hundreds of times larger than the answers, so a plan says where they go and how
+many bytes they may take, and the runner holds to it.
+
+Two places to keep them, chosen per lot on the plan:
+
+- `database`: in the response's own columns. Right for small lots.
+- `files`: in compressed files under BELT_CAPTURE_DIR, one line per response, each file
+  registered as an artifact with its hash when it is closed. The response keeps a pointer
+  to its file and line. Right for a study too large for the database.
+
+Either way they are kept in a compact layout: one list of tokens and one of numbers, in
+place of an object per token and per alternative. `expand` gives back exactly what the
+provider sent.
+
+    uv run python -m belt.captures register     (files a stopped belt left unregistered)
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import psycopg
+
+from belt import db
+
+STORES = ("database", "files")
+ASKS = ("logprobs", "top_logprobs", "return_token_ids")
+# Estimates of the compact layout, in bytes, rounded up from measured answers.
+PER_TOKEN = 48
+PER_ALTERNATIVE = 40
+PER_TOKEN_ID = 8
+# A lot whose captures could pass this needs its plan to state a storage limit.
+ASK_ABOVE = int(os.environ.get("BELT_CAPTURE_ASK_ABOVE_BYTES") or 5 * 10**9)
+# Never plan to fill more than this share of what is free.
+SHARE_OF_FREE = 0.5
+PART_BYTES = int(os.environ.get("BELT_CAPTURE_PART_BYTES") or 10**9)
+ENTRY = {"token", "logprob", "bytes", "top_logprobs"}
+ALTERNATIVE = {"token", "logprob", "bytes"}
+
+
+def asked(params: dict) -> dict | None:
+    """What a lot's params ask to have captured, or None if nothing."""
+    out = {"logprobs": bool(params.get("logprobs")),
+           "top_logprobs": int(params.get("top_logprobs") or 0) if params.get("logprobs") else 0,
+           "token_ids": bool(params.get("return_token_ids"))}  # fmt: skip
+    return out if out["logprobs"] or out["token_ids"] else None
+
+
+def per_request(params: dict, max_tokens: int, input_tokens: int = 0) -> int:
+    """The most one answer's captures can take, in bytes."""
+    want = asked(params)
+    if not want:
+        return 0
+    size = 0
+    if want["logprobs"]:
+        size += max_tokens * (PER_TOKEN + PER_ALTERNATIVE * want["top_logprobs"])
+    if want["token_ids"]:
+        size += (max_tokens + input_tokens) * PER_TOKEN_ID
+    return size
+
+
+def human(size: int) -> str:
+    for unit, scale in (("TB", 10**12), ("GB", 10**9), ("MB", 10**6), ("KB", 10**3)):
+        if size >= scale:
+            return f"{size / scale:,.1f} {unit}"
+    return f"{size} bytes"
+
+
+def directory() -> Path | None:
+    path = os.environ.get("BELT_CAPTURE_DIR")
+    return Path(path) if path else None
+
+
+def free_bytes(conn: psycopg.Connection, store: str) -> int | None:
+    """Room left where captures would go, or None if belt cannot tell. For files it is the
+    disk's free space. For the database it is the volume's size, which belt has to be told
+    (BELT_DB_VOLUME_BYTES), less what the database holds."""
+    if store == "files":
+        where = directory()
+        return shutil.disk_usage(where).free if where and where.is_dir() else None
+    volume = os.environ.get("BELT_DB_VOLUME_BYTES")
+    if not volume:
+        return None
+    used = conn.execute("SELECT pg_database_size(current_database())").fetchone()[0]
+    return max(int(volume) - used, 0)
+
+
+# ---- the compact layout ---------------------------------------------------------------------
+
+
+def _bytes_of(token) -> list[int] | None:
+    return list(token.encode("utf-8")) if isinstance(token, str) else None
+
+
+def compact(content: list) -> dict:
+    """A provider's list of per-token entries as lists of tokens and numbers. Anything
+    with a shape belt does not know is kept as it came, so nothing is ever lost."""
+    plain = all(
+        isinstance(e, dict) and set(e) <= ENTRY and isinstance(e.get("token"), str)
+        and all(isinstance(a, dict) and set(a) <= ALTERNATIVE and isinstance(a.get("token"), str)
+                for a in e.get("top_logprobs") or [])
+        and isinstance(e.get("top_logprobs", []), list)
+        for e in content
+    )  # fmt: skip
+    if not plain:
+        return {"v": 0, "content": content}
+    out = {"v": 1, "tokens": [e["token"] for e in content],
+           "logprobs": [e.get("logprob") for e in content]}  # fmt: skip
+    if any("top_logprobs" in e for e in content):
+        out["top_tokens"] = [[a["token"] for a in e["top_logprobs"]] if "top_logprobs" in e
+                             else None for e in content]  # fmt: skip
+        out["top_logprobs"] = [[a.get("logprob") for a in e["top_logprobs"]]
+                               if "top_logprobs" in e else None for e in content]  # fmt: skip
+    # Bytes are kept only where they are not simply the token's own text.
+    odd = {str(i): e.get("bytes") for i, e in enumerate(content)
+           if ("bytes" in e) and e["bytes"] != _bytes_of(e["token"])}  # fmt: skip
+    odd.update({f"{i}.{j}": a.get("bytes") for i, e in enumerate(content)
+                for j, a in enumerate(e.get("top_logprobs") or [])
+                if ("bytes" in a) and a["bytes"] != _bytes_of(a["token"])})  # fmt: skip
+    missing = [str(i) for i, e in enumerate(content) if "bytes" not in e]
+    missing += [f"{i}.{j}" for i, e in enumerate(content)
+                for j, a in enumerate(e.get("top_logprobs") or []) if "bytes" not in a]  # fmt: skip
+    if odd:
+        out["bytes"] = odd
+    if missing:
+        out["no_bytes"] = missing
+    if any("logprob" not in e for e in content) or any(
+            "logprob" not in a for e in content for a in e.get("top_logprobs") or []):  # fmt: skip
+        return {"v": 0, "content": content}
+    return out
+
+
+def expand(stored) -> list | None:
+    """Exactly what the provider sent, from either layout. An older row holds the list
+    itself."""
+    if stored is None or isinstance(stored, list):
+        return stored
+    if stored.get("v") == 0:
+        return stored["content"]
+    odd, missing = stored.get("bytes") or {}, set(stored.get("no_bytes") or [])
+
+    def one(token, logprob, key):
+        entry = {"token": token, "logprob": logprob}
+        if key not in missing:
+            entry["bytes"] = odd[key] if key in odd else _bytes_of(token)
+        return entry
+
+    out = []
+    for i, (token, logprob) in enumerate(zip(stored["tokens"], stored["logprobs"], strict=True)):
+        entry = one(token, logprob, str(i))
+        tops = stored.get("top_tokens")
+        if tops is not None and tops[i] is not None:
+            entry["top_logprobs"] = [one(t, p, f"{i}.{j}") for j, (t, p) in enumerate(
+                zip(tops[i], stored["top_logprobs"][i], strict=True))]  # fmt: skip
+        out.append(entry)
+    return out
+
+
+def size_of(logprobs, token_ids, prompt_token_ids) -> int:
+    """Bytes these captures take as stored."""
+    size = len(json.dumps(logprobs, ensure_ascii=False).encode()) if logprobs else 0
+    return size + PER_TOKEN_ID * (len(token_ids or []) + len(prompt_token_ids or []))
+
+
+# ---- kept in files --------------------------------------------------------------------------
+
+
+class Writer:
+    """One run's captures, appended to compressed files. One line per response. A part is
+    closed and registered as an artifact when it is full and when the run ends."""
+
+    def __init__(self, conn: psycopg.Connection, run_id: int, lot_id: int, project: str,
+                 project_id: int, root: Path):  # fmt: skip
+        self.conn, self.run_id, self.lot_id, self.project_id = conn, run_id, lot_id, project_id
+        self.root = root
+        self.folder = Path(project) / f"lot-{lot_id}" / f"run-{run_id}"
+        (root / self.folder).mkdir(parents=True, exist_ok=True)
+        self.part, self.line, self.written, self.file = 0, 0, 0, None
+
+    def _open(self) -> None:
+        self.part += 1
+        self.line = self.written = 0
+        self.relative = self.folder / f"part-{self.part:04d}.jsonl.gz"
+        self.file = gzip.open(self.root / self.relative, "ab")  # noqa: SIM115 (kept open)
+
+    def write(self, response_id: int, request_id: int, logprobs, token_ids,
+              prompt_token_ids) -> dict:  # fmt: skip
+        """Append one response's captures. Returns the pointer to keep on the response."""
+        if self.file is None or self.written >= PART_BYTES:
+            self.close()
+            self._open()
+        row = json.dumps({"response_id": response_id, "request_id": request_id,
+                          "logprobs": logprobs, "token_ids": token_ids,
+                          "prompt_token_ids": prompt_token_ids}, ensure_ascii=False)  # fmt: skip
+        self.file.write(row.encode() + b"\n")
+        self.file.flush()  # readable up to here even if belt stops
+        self.line += 1
+        self.written += len(row) + 1
+        return {"file": str(self.relative), "line": self.line}
+
+    def close(self) -> None:
+        if self.file is None:
+            return
+        self.file.close()
+        self.file = None
+        register(self.conn, self.root, self.relative, self.project_id, self.lot_id, self.run_id)
+
+
+def register(conn: psycopg.Connection, root: Path, relative: Path, project_id: int,
+             lot_id: int, run_id: int) -> int:  # fmt: skip
+    """Record a finished capture file as an artifact of its lot, with its hash."""
+    path = root / relative
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    artifact_id = conn.execute(
+        "INSERT INTO artifact (project_id, sha256, bytes, format, describes, produced_by) "
+        "VALUES (%s, %s, %s, 'jsonl.gz', %s, %s) ON CONFLICT (project_id, sha256) "
+        "DO UPDATE SET sha256 = EXCLUDED.sha256 RETURNING id",
+        (project_id, digest.hexdigest(), path.stat().st_size,
+         "log probabilities and token ids, one line per response, in belt's compact layout",
+         json.dumps({"belt": "captures", "run_id": run_id, "file": str(relative)})),
+    ).fetchone()[0]  # fmt: skip
+    conn.execute(
+        "INSERT INTO artifact_location (artifact_id, uri, checkable) VALUES (%s, %s, true) "
+        "ON CONFLICT DO NOTHING", (artifact_id, "capture://" + str(relative)))  # fmt: skip
+    if not conn.execute("SELECT 1 FROM artifact_link WHERE artifact_id = %s AND lot_id = %s",
+                        (artifact_id, lot_id)).fetchone():  # fmt: skip
+        conn.execute(
+            "INSERT INTO artifact_link (artifact_id, lot_id, selector, capture) "
+            "VALUES (%s, %s, %s, 'same_pass')",
+            (artifact_id, lot_id, json.dumps({"run_id": run_id})))  # fmt: skip
+    conn.commit()
+    return artifact_id
+
+
+def register_orphans(conn: psycopg.Connection, root: Path | None = None) -> int:
+    """Register capture files that a stopped belt left behind: on disk, pointed to by
+    responses, but with no artifact. Files of a run still sending are left alone."""
+    root = root or directory()
+    if root is None or not root.is_dir():
+        return 0
+    done = 0
+    for path in sorted(root.glob("*/lot-*/run-*/part-*.jsonl.gz")):
+        relative = path.relative_to(root)
+        if conn.execute("SELECT 1 FROM artifact_location WHERE uri = %s",
+                        ("capture://" + str(relative),)).fetchone():  # fmt: skip
+            continue
+        run_id = int(relative.parts[2].removeprefix("run-"))
+        row = conn.execute(
+            "SELECT r.state, r.lot_id, p.project_id FROM run r JOIN lot l ON l.id = r.lot_id "
+            'JOIN "order" o ON o.id = l.order_id JOIN protocol p ON p.id = o.protocol_id '
+            "WHERE r.id = %s", (run_id,)).fetchone()  # fmt: skip
+        if row is None or row[0] == "running":
+            continue
+        register(conn, root, relative, row[2], row[1], run_id)
+        done += 1
+    return done
+
+
+def read(conn: psycopg.Connection, response_id: int, root: Path | None = None) -> dict | None:
+    """A response's captures from wherever they are kept, as the provider sent them."""
+    row = conn.execute(
+        "SELECT logprobs, token_ids, extra->'prompt_token_ids', extra->'captured' "
+        "FROM response WHERE id = %s", (response_id,)).fetchone()  # fmt: skip
+    if row is None:
+        return None
+    logprobs, token_ids, prompt_ids, pointer = row
+    store = "database"
+    if pointer:
+        store, root = "files", root or directory()
+        if root is None:
+            raise FileNotFoundError("BELT_CAPTURE_DIR is not set, so the capture files "
+                                    "cannot be read here.")  # fmt: skip
+        with gzip.open(root / pointer["file"], "rb") as f:
+            for n, line in enumerate(f, 1):
+                if n == pointer["line"]:
+                    kept = json.loads(line)
+                    break
+            else:
+                raise FileNotFoundError(f"{pointer['file']} has no line {pointer['line']}.")
+        if kept["response_id"] != response_id:
+            raise ValueError(f"{pointer['file']} line {pointer['line']} is another response's.")
+        logprobs, token_ids, prompt_ids = (kept["logprobs"], kept["token_ids"],
+                                           kept["prompt_token_ids"])  # fmt: skip
+    if logprobs is None and token_ids is None and prompt_ids is None:
+        return None
+    return {"response_id": response_id, "kept_in": store, "logprobs": expand(logprobs),
+            "token_ids": token_ids, "prompt_token_ids": prompt_ids}  # fmt: skip
+
+
+def main(argv: list[str] | None = None) -> int:
+    if (sys.argv[1:] if argv is None else argv) != ["register"]:
+        print("usage: python -m belt.captures register")
+        return 1
+    with db.connect() as conn:
+        print(f"registered {register_orphans(conn)} capture file(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -148,6 +148,13 @@ async def get_grant(grant_id: int) -> dict:
     return await _call("GET", f"/grants/{grant_id}")
 
 
+@server.tool()
+async def get_captures(response_id: int) -> dict:
+    """One response's log probabilities and token ids, as the provider sent them. They
+    are large: read them one response at a time, and only for responses you need."""
+    return await _call("GET", f"/responses/{response_id}/captures")
+
+
 # ---- doing ---------------------------------------------------------------------------------
 
 
@@ -186,7 +193,9 @@ async def submit_lot(project: str, protocol: str, order: str, setup: dict, items
     reject temperature, top_p and top_k, so leave "sampling" out unless the model takes them.
     items: [{"item_key": "...", "messages": [{"role": "user", "content": "..."}],
     "sample_index": 0}]. To ask the same thing again on purpose, use another sample_index.
-    params: must set max_tokens. The same content submitted again is the same lot."""
+    params: must set max_tokens. May set "logprobs": true, "top_logprobs": up to 20, and
+    on a vLLM server "return_token_ids": true. Alternatives cost storage: 20 of them make
+    an answer's stored size hundreds of times larger, so ask for as few as the analysis needs. The same content submitted again is the same lot."""
     return await _call("POST", "/lots", {"project": project, "protocol": protocol,
                                          "order": order, "setup": setup, "items": items,
                                          "params": params, "kind": kind})  # fmt: skip
@@ -201,6 +210,8 @@ async def create_plan(project: str, lots: list[dict], ceiling_usd: str,
     lots: [{"lot_id": 1, "allocation_usd": "0.50" (left out: belt's worst case; for a lot
     on the researcher's own hardware give request_limit and token_limit, or neither),
     "depends_on": [lot ids that must seal first], "hold_after": false,
+    "store_captures": "database" or "files" and "storage_limit_bytes" (only for a lot that
+    asks for logprobs or token ids; belt says when the limit must be given),
     "mode": "sync" or "flex", "delivery": {"concurrency": 4, "pause_after": 5,
     "retries": 2, "timeout_s": 300} (any left out get these defaults)}].
     To change an approved plan, create a new one with `supersedes`."""

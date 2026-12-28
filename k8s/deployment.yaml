@@ -7,6 +7,9 @@ metadata:
     app.kubernetes.io/name: belt
 spec:
   replicas: 1
+  # The capture volume can be mounted by one pod at a time, so the old pod goes first.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: belt
@@ -22,6 +25,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 1000
         runAsGroup: 1000
+        fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
       initContainers:
@@ -61,6 +65,13 @@ spec:
             # `kubectl -n belt-dev port-forward svc/belt 8000` and open localhost:8000/panel.
             - name: BELT_PANEL
               value: "on"
+            # Log probabilities and token ids. Lots whose plan keeps them in files write
+            # here (k8s/dev-captures.yaml). The database volume's size lets belt refuse a
+            # plan whose captures would not fit; keep it in step with dev-database.yaml.
+            - name: BELT_CAPTURE_DIR
+              value: /captures
+            - name: BELT_DB_VOLUME_BYTES
+              value: "5368709120"
             # Telemetry, the same contract as every app on the cluster: traces and
             # metrics go to Alloy, which forwards to Tempo and Prometheus.
             # OTEL_SERVICE_NAME=belt is the image default. "dev" keeps this copy out
@@ -107,6 +118,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: captures
+              mountPath: /captures
       volumes:
         - name: tmp
           emptyDir: {}
+        - name: captures
+          persistentVolumeClaim:
+            claimName: belt-captures

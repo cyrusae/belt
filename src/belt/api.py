@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from belt import (
     approvals,
+    captures,
     checkpoints,
     clients,
     db,
@@ -103,6 +104,11 @@ class PlanLot(BaseModel):
     # requests may be sent and how many output tokens produced. Left out: all of the lot.
     request_limit: int | None = Field(default=None, gt=0)
     token_limit: int | None = Field(default=None, gt=0)
+    # Only for a lot that asks for log probabilities or token ids: where they are kept
+    # ("database", the default, or "files") and the most bytes they may take. The limit
+    # may be left out for a small lot; belt says when it must be given.
+    store_captures: Literal["database", "files"] | None = None
+    storage_limit_bytes: int | None = Field(default=None, gt=0)
     # Any of concurrency, pause_after, retries, timeout_s. What is left out gets belt's
     # default; the card shows all four and marks any that were changed.
     delivery: dict = {}
@@ -404,6 +410,24 @@ def run_lot(lot_id: int, conn: Conn, client: Writer,
     except NotYet:
         raise HTTPException(503, "belt is busy with other runs; try again shortly.") from None
     return {"run_id": run_id, "state": "running"}
+
+
+@router.get("/responses/{response_id}/captures")
+def get_captures(response_id: int, conn: Conn, client: Reader) -> dict:
+    """One response's log probabilities and token ids, as the provider sent them, from
+    wherever they are kept. They are large, so they are read one response at a time."""
+    row = conn.execute("SELECT u.lot_id FROM response r JOIN run u ON u.id = r.run_id "
+                       "WHERE r.id = %s", (response_id,)).fetchone()  # fmt: skip
+    if row is None:
+        raise HTTPException(404, f"There is no response {response_id}.")
+    _scope(client, _lot_project(conn, row[0]))
+    try:
+        found = captures.read(conn, response_id)
+    except (FileNotFoundError, ValueError) as error:
+        raise HTTPException(503, f"The captures could not be read: {error}") from error
+    if found is None:
+        raise HTTPException(404, f"Response {response_id} has no log probabilities or token ids.")
+    return found
 
 
 @router.get("/runs/{run_id}")
