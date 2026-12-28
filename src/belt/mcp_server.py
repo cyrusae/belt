@@ -201,10 +201,14 @@ async def create_plan(project: str, lots: list[dict], ceiling_usd: str,
 
 
 @server.tool()
-async def request_approval(plan_id: int, grant_id: int | None = None) -> dict:
-    """Post a plan's card for a person to decide. Unanswered means no. With `grant_id`,
-    the plan starts at once if it fits that grant, and belt says which term it breaks if not."""
-    return await _call("POST", f"/plans/{plan_id}/request-approval", grant_id=grant_id)
+async def request_approval(plan_id: int, grant_id: int | None = None,
+                           expires_in_minutes: int | None = None) -> dict:  # fmt: skip
+    """Post a plan's card for a person to decide. Unanswered means no; the card waits 24
+    hours unless `expires_in_minutes` says otherwise. belt first checks that each lot's
+    route is served and refuses, saying what is served instead, if one is not. With
+    `grant_id`, the plan starts at once if it fits that grant."""
+    return await _call("POST", f"/plans/{plan_id}/request-approval", grant_id=grant_id,
+                       expires_in_minutes=expires_in_minutes)  # fmt: skip
 
 
 @server.tool()

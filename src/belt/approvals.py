@@ -337,7 +337,8 @@ def _requester_lines(requester: dict) -> list[dict]:
 
 
 def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
-                    expires_at: datetime, summarise: bool = False) -> tuple[dict, list[dict], dict]:  # fmt: skip
+                    expires_at: datetime, summarise: bool = False,
+                    routes: dict | None = None) -> tuple[dict, list[dict], dict]:  # fmt: skip
     """The ask for a plan, sections that overflow into the thread, and the numbers shown.
 
     `summarise` puts every lot in the thread even when there are few of them."""
@@ -394,6 +395,15 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         head.append(_fact(", ".join(delivery_words(DELIVERY_DEFAULTS))[:80], "Sending",
                           note=f"CHANGED for {len(changed)} of {len(lots)} lots; "
                                "marked on each lot"))  # fmt: skip
+    if routes:  # what OpenRouter's listing said, moments ago, about who serves these
+        if routes["warnings"]:
+            head.append(_fact(f"{len(routes['warnings'])} warning(s)", "Routes",
+                              note="; ".join(routes["warnings"])))  # fmt: skip
+        elif routes["unchecked"]:
+            head.append(_fact("not checked", "Routes", note=routes["unchecked"]))
+        elif routes["checked"]:
+            head.append(_fact("all served as pinned", "Routes",
+                              note="per OpenRouter's listing just now"))  # fmt: skip
     answered = sum(e.get("already_answered", 0) for e in estimates)
     if answered:
         head.append(_fact(f"{answered:,} requests", "Already answered", note="not sent again"))
@@ -520,8 +530,12 @@ def request_approval(
     trigger: str = "job_start",
     expires_in: timedelta = DEFAULT_EXPIRY,
     now: datetime | None = None,
+    route_check=None,
 ) -> str:
-    """Post the plan's card and record the pending request. Returns the request id."""
+    """Post the plan's card and record the pending request. Returns the request id.
+
+    `route_check(conn, plan_id)` (belt.routes.check_plan) looks up whether each lot's
+    route is served. A lot that cannot be served is refused here, before anyone is asked."""
     row = conn.execute(
         "SELECT project_id, status, supersedes_id, requester FROM plan WHERE id = %s", (plan_id,)
     ).fetchone()
@@ -533,9 +547,16 @@ def request_approval(
             f"Plan {plan_id} is {status}, not a draft. A plan is asked about once; to change "
             "what is approved, create a new plan that supersedes it."
         )
+    routes = route_check(conn, plan_id) if route_check else None
+    if routes and routes["blocking"]:
+        raise NotAllowed(
+            f"Plan {plan_id} was not sent for approval, because part of it cannot be "
+            "served: " + " ".join(routes["blocking"][:5])
+        )
     request_id = f"p{plan_id}-{uuid.uuid4().hex[:12]}"
     expires_at = (now or datetime.now(UTC)) + expires_in
-    ask, overflow, numbers = build_plan_card(conn, plan_id, request_id, expires_at)
+    ask, overflow, numbers = build_plan_card(conn, plan_id, request_id, expires_at,
+                                             routes=routes)  # fmt: skip
     if not overflow:
         # A dozen long-named lots may not fit on a card. Ask the bot how long this one is,
         # and fall back to the summary layout if it would be refused. A bot that cannot
@@ -545,7 +566,7 @@ def request_approval(
         except BotError as error:
             if error.status == 422:
                 ask, overflow, numbers = build_plan_card(
-                    conn, plan_id, request_id, expires_at, summarise=True
+                    conn, plan_id, request_id, expires_at, summarise=True, routes=routes
                 )
     if supersedes_id:
         # Post the new version under the card it replaces, when that card is known.
