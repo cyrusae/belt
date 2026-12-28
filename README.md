@@ -2,7 +2,9 @@
 
 belt is the successor to [harness](https://github.com/cyrusae/harness): a service that sends lots of requests to chat-completion APIs with a person's approval, spend limits, and an archive of what was asked and what came back.
 
-`reference/harness/` is a copy of cyrusae/harness at commit 2cbfd1e, kept so the original code is easy to read while belt is written. The harness repo itself stays as the archive and is not changed from here.
+`reference/harness/` is the code of the old harness (cyrusae/harness at commit 2cbfd1e), kept as a record of where belt came from: its source, its reference documentation and its configuration examples. Its tests, planning notes and status files are not included. belt does not import or run any of it.
+
+`tests/fixtures/harness_smoke/` holds the old harness's own small live runs, which belt's importer is tested against.
 
 ## Status
 
@@ -174,3 +176,7 @@ and all of it is read through `belt.outside.fetch_json`. To point a running belt
 uv run python -m tests.hostile --list
 uv run python -m tests.hostile --port 8666 --scenario drip_body
 ```
+
+## Licence
+
+Apache License 2.0. See `LICENSE`.

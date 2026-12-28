@@ -1,4 +1,4 @@
-"""Importer tests against the harness's own smoke runs (reference/harness/live_smoke).
+"""Importer tests against the old harness's own smoke runs (tests/fixtures/harness_smoke).
 
 They need a Postgres server (docker compose up -d); without one they are skipped.
 """
@@ -13,7 +13,7 @@ import pytest
 from belt import db
 from belt.importers.harness import Importer, classify, harness_request_hash
 
-FIXTURE = Path(__file__).resolve().parents[1] / "reference" / "harness" / "live_smoke"
+FIXTURE = Path(__file__).resolve().parent / "fixtures" / "harness_smoke"
 
 
 @pytest.fixture
