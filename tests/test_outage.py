@@ -266,3 +266,64 @@ def test_the_owner_can_stop_everything_from_the_command_line(conn, bot, monkeypa
             )
         }
     )
+
+
+def test_a_reply_to_a_card_the_bot_does_not_know_is_posted_on_its_own():
+    import httpx2 as httpx
+
+    from belt.bot import HttpBot
+
+    seen = []
+
+    def answer(request):
+        body = __import__("json").loads(request.content)
+        seen.append(body)
+        if "reply_to" in body:
+            return httpx.Response(
+                404, json={"detail": "reply_to is not one of this caller's cards here"}
+            )
+        return httpx.Response(201, json={"channel_id": "11", "message_id": "22"})
+
+    client = HttpBot("http://bot", "t", transport=httpx.MockTransport(answer))
+    assert client.post_notice({"title": "x", "reply_to": "999"})["message_id"] == "22"
+    assert [("reply_to" in b) for b in seen] == [True, False]
+    assert client.post_ask({"title": "y", "reply_to": "999"})["message_id"] == "22"
+    # Any other 404 is not papered over.
+    gone = httpx.MockTransport(lambda r: httpx.Response(404, json={"detail": "Not Found"}))
+    with pytest.raises(BotError, match="404"):
+        HttpBot("http://bot", "t", transport=gone).post_notice({"title": "x", "reply_to": "9"})
+
+
+def test_a_message_the_bot_refuses_outright_does_not_hold_up_the_rest(conn, bot):  # noqa: F811
+    a, b = lot_of(conn, 1, order="a"), lot_of(conn, 1, order="b")
+    first, second = approve(conn, bot, [a]), approve(conn, bot, [b], ceiling=6)
+    bot.down = True
+    approvals.cancel_plan(conn, bot, first, "one")
+    approvals.cancel_plan(conn, bot, second, "two")
+    bot.down = False
+
+    def choosy(notice):  # the bot is up, and refuses the first notice for good
+        if f"Plan {first} " in notice["title"]:
+            raise BotError("approval bot answered 422: no", 422)
+        return FakeBot.post_notice(bot, notice)
+
+    bot.post_notice = choosy
+    done = approvals.deliver_owed(conn, bot)
+    assert (done["notices"], done["refused"], done["failed"]) == (1, 1, None)
+    assert bot.notices[-1]["title"] == f"Plan {second} cancelled"  # not stuck behind it
+    assert outbox.waiting(conn) == 0  # nothing left to retry, so nothing to alert about
+    reason = count(conn, "SELECT last_error FROM owed_notice WHERE refused_at IS NOT NULL")
+    assert "422" in reason
+    # An outage, or the bot not recognising belt, is not a refusal of the message: keep it.
+    third = approve(conn, bot, [lot_of(conn, 1, order="c")], ceiling=7)
+    for status in (None, 401, 429, 500, 503):
+
+        def unwell(notice, status=status):
+            raise BotError("approval bot unwell", status)
+
+        bot.post_notice = unwell
+        if status is None:
+            approvals.cancel_plan(conn, bot, third, "three")
+        else:
+            approvals.deliver_owed(conn, bot)
+        assert outbox.waiting(conn) >= 1, status
