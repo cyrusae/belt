@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import api, approvals, db, outbox, panel, runner, telemetry
+from belt import api, approvals, checkpoints, db, outbox, panel, runner, telemetry
 
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_000_000
@@ -40,6 +40,13 @@ def expire_once() -> int:
         return approvals.expire_due(conn, api.get_bot())
 
 
+def complete_once() -> list[int]:
+    """Mark finished plans completed: the catch-all for a plan whose last lot finished
+    some way the runner did not see, such as a hold being released."""
+    with telemetry.quiet(), db.connect() as conn:
+        return checkpoints.complete_finished(conn)
+
+
 def deliver_once() -> dict | None:
     """Send whatever belt still owes the approval channel. Returns what was done, or
     None when nothing was owed."""
@@ -56,6 +63,9 @@ async def _expiry_loop() -> None:
             closed = await asyncio.to_thread(expire_once)
             if closed:
                 log.info("expired %s unanswered approval request(s)", closed)
+            finished = await asyncio.to_thread(complete_once)
+            if finished:
+                log.info("plan(s) completed: %s", finished)
             done = await asyncio.to_thread(deliver_once)
             if done and done.get("failed"):
                 log.warning("still owed to the approval channel: %s", done["failed"])

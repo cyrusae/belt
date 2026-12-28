@@ -496,6 +496,8 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
                 f"Plan {plan_id} said to stop here for a look.")  # fmt: skip
         checkpoints.stop_and_ask(conn, bot, plan_id, lot_id, "hold_point", held, facts)
         summary["holding"] = True
+    if sealed and plan_id in checkpoints.complete_finished(conn, bot):
+        summary["plan_completed"] = True
     return summary
 
 

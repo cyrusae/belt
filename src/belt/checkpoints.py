@@ -54,6 +54,64 @@ def seal_if_complete(conn: psycopg.Connection, lot_id: int, run_id: int) -> bool
     return sealed is not None
 
 
+def complete_finished(conn: psycopg.Connection, bot: Bot | None = None) -> list[int]:
+    """Mark as completed every approved plan with nothing left to do: each lot sealed or
+    halted, no run sending, no batch at a provider, no question waiting. A completed plan
+    covers no further sending. The card's footer and a notice are owed in the same
+    transaction. Returns the plans completed."""
+    from belt.approvals import deliver_owed
+
+    rows = conn.execute(
+        "UPDATE plan p SET status = 'completed', completed_at = now() WHERE p.status = 'approved' "
+        "AND EXISTS (SELECT 1 FROM plan_lot pl WHERE pl.plan_id = p.id) "
+        "AND NOT EXISTS (SELECT 1 FROM plan_lot pl JOIN lot l ON l.id = pl.lot_id "
+        "WHERE pl.plan_id = p.id AND pl.state <> 'halted' AND l.sealed_at IS NULL) "
+        "AND NOT EXISTS (SELECT 1 FROM run r WHERE r.plan_id = p.id "
+        "AND r.state IN ('running', 'submitted')) "
+        "AND NOT EXISTS (SELECT 1 FROM approval_request q WHERE q.plan_id = p.id "
+        "AND q.kind = 'pause' AND q.status = 'pending') "
+        "RETURNING p.id, p.content_hash, p.ceiling_usd"
+    ).fetchall()
+    for plan_id, plan_hash, ceiling in rows:
+        sealed, halted = conn.execute(
+            "SELECT count(*) FILTER (WHERE pl.state <> 'halted'), "
+            "count(*) FILTER (WHERE pl.state = 'halted') FROM plan_lot pl WHERE pl.plan_id = %s",
+            (plan_id,),
+        ).fetchone()
+        spent = conn.execute(
+            "SELECT COALESCE(sum(x.cost_usd::numeric), 0) FROM run r JOIN response x "
+            "ON x.run_id = r.id WHERE r.plan_id = %s",
+            (plan_id,),
+        ).fetchone()[0]
+        lots = f"{sealed} lot(s) sealed" + (f", {halted} halted" if halted else "")
+        detail = f"Completed: {lots}. Spent {_spent(spent)} of {_spent(ceiling)} approved."
+        card = None
+        for request_id, message_id in conn.execute(
+            "SELECT id, message_id FROM approval_request WHERE plan_id = %s AND kind = 'plan' "
+            "AND status = 'approved' ORDER BY requested_at",
+            (plan_id,),
+        ).fetchall():
+            outbox.owe_status(conn, request_id, "completed", "good", detail)
+            card = message_id or card
+        outbox.owe_notice(conn, plan_id, {
+            **({"reply_to": card} if card else {}),
+            "request_id": f"d{plan_id}-{uuid.uuid4().hex[:12]}", "content_hash": plan_hash,
+            "title": f"Plan {plan_id} completed", "status": "completed", "tone": "good",
+            "requester": [{"label": "client", "value": "belt", "trust": "client"}],
+            "sections": [{"provenance": "computed", "title": "Result", "facts": [
+                              _fact(lots, "Lots"), _fact(_spent(spent), "Spent", "money"),
+                              _fact(_spent(ceiling), "Approved", "money")]},
+                         {"provenance": "computed", "title": "Effect",
+                          "text": "Nothing is left to send under this plan, and it covers no "
+                                  "further sending. Sending any of its lots again needs a new "
+                                  "plan and a new approval."}],
+        })  # fmt: skip
+    conn.commit()
+    if rows and bot is not None:
+        deliver_owed(conn, bot)
+    return [r[0] for r in rows]
+
+
 def waiting_on(conn: psycopg.Connection, plan_id: int, lot_id: int) -> list[str]:
     """Names of the lots this one depends on, under this plan, that have not sealed."""
     rows = conn.execute(
@@ -277,6 +335,7 @@ def halt_lot(conn: psycopg.Connection, bot: Bot | None, plan_id: int, lot_id: in
     })  # fmt: skip
     conn.commit()
     deliver_owed(conn, bot)
+    complete_finished(conn, bot)  # that may have been the plan's last unfinished lot
     return outstanding(conn, plan_id)
 
 

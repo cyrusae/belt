@@ -9,7 +9,7 @@ from decimal import Decimal
 import pytest
 from fastapi.testclient import TestClient
 
-from belt import api, approvals, clients, prices, runner, submit
+from belt import api, approvals, checkpoints, clients, prices, runner, submit
 from belt.app import app
 from belt.providers import openrouter
 from tests.hostile import (
@@ -94,7 +94,7 @@ def serving(body) -> Hostile:
 def test_a_lot_is_sent_recorded_and_never_sent_twice(conn, world):  # noqa: F811
     same = {"item_key": "noun-0-again", "messages": items(1)[0]["messages"]}
     lot_id = lot_of(conn, items=[*items(3), same])
-    approve(conn, world, [lot_id])
+    approve(conn, world, [lot_id, lot_of(conn, 2, order="later")])  # the plan stays open
     with Hostile("ok", good=provider_good) as server:
         first = go(server, lot_id)
         assert len(server.requests) == 3  # two items ask the same thing: sent once
@@ -409,6 +409,50 @@ def test_a_lot_seals_when_complete_and_dependents_wait_for_it(conn, world):  # n
         "SELECT sealed_at, sealed_run_id FROM lot WHERE id = %s", (first,)
     ).fetchone()
     assert sealed_at is not None and by == rest["run_id"]
+
+
+def test_a_plan_is_completed_when_every_lot_is_sealed_or_halted(conn, world):  # noqa: F811
+    a, b, c = (lot_of(conn, 2, order=x) for x in ("a", "b", "c"))
+    plan_id = plan_with(conn, world, [{"lot_id": a}, {"lot_id": b}, {"lot_id": c}])
+    status = lambda: count(conn, "SELECT status FROM plan WHERE id = %s", plan_id)
+    with Hostile("ok", good=provider_good) as server:
+        assert "plan_completed" not in go(server, a, world) and status() == "approved"
+        checkpoints.halt_lot(conn, world, plan_id, b, "not needed", "tester")
+        assert status() == "approved"  # c is neither sealed nor halted
+        conn.execute("INSERT INTO run (lot_id, plan_id, state, reserved_usd, started_at) "
+                     "VALUES (%s, %s, 'submitted', 0.25, now())", (a, plan_id))  # fmt: skip
+        conn.commit()
+        assert go(server, c, world)["sealed"] and status() == "approved"  # a batch is still out
+        conn.execute("UPDATE run SET state = 'finished', reserved_usd = 0 "
+                     "WHERE state = 'submitted'")  # fmt: skip
+        conn.commit()
+        assert checkpoints.complete_finished(conn, world) == [plan_id]
+        assert checkpoints.complete_finished(conn, world) == []  # once
+        assert status() == "completed"
+        notice = world.notices[-1]
+        assert notice["title"] == f"Plan {plan_id} completed" and notice["tone"] == "good"
+        assert [f["value"] for f in notice["sections"][0]["facts"]] == [
+            "2 lot(s) sealed, 1 halted", "under $0.01", "$5.00"]  # fmt: skip
+        footer = world.statuses[-1][1]
+        assert footer["status"] == "completed" and not footer.get("buttons")
+        # It covers nothing further, cannot be cancelled, and says why.
+        with pytest.raises(approvals.NotAllowed):
+            go(server, a)
+        assert "is completed" in approvals.may_start(conn, a)[1]
+        with pytest.raises(approvals.NotAllowed, match="already completed"):
+            approvals.cancel_plan(conn, world, plan_id, "late")
+        assert len(server.requests) == 2  # lots a and c ask the same things: sent once
+
+
+def test_a_plan_holding_for_a_look_is_not_completed_until_released(conn, world):  # noqa: F811
+    only = lot_of(conn, 2, order="pilot-lot")
+    plan_id = plan_with(conn, world, [{"lot_id": only, "hold_after": True}])
+    with Hostile("ok", good=provider_good) as server:
+        assert go(server, only, world)["holding"]
+    assert checkpoints.complete_finished(conn, world) == []
+    assert count(conn, "SELECT status FROM plan WHERE id = %s", plan_id) == "paused"
+    pause_tap(conn, world, "resume")
+    assert checkpoints.complete_finished(conn, world) == [plan_id]
 
 
 def test_a_hold_stops_the_plan_for_a_look_until_someone_continues(conn, world):  # noqa: F811

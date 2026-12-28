@@ -68,7 +68,10 @@ def test_a_granted_plan_starts_without_a_card_and_is_announced(conn, world):  # 
     with Hostile("ok", good=provider_good) as server:
         assert go(server, lot_id)["ok"] == 1
     seen = grants.show(conn, grant_id)
-    assert seen["usable"] and seen["held_usd"] == "0.2000" and seen["plans"] == [plan_id]
+    # The plan's only lot sealed, so the plan completed: the grant now holds what was
+    # spent and not the plan's whole ceiling.
+    assert count(conn, "SELECT status FROM plan WHERE id = %s", plan_id) == "completed"
+    assert seen["usable"] and seen["held_usd"] == "0.00002" and seen["plans"] == [plan_id]
 
 
 def test_every_term_of_a_grant_is_checked(conn, world):  # noqa: F811
