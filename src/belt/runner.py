@@ -89,13 +89,18 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
     """Runs in a worker thread. Touches no database; fills in `work.tries`."""
     via = providers.get(setup["api_provider"])
     payload = via.build(setup, work.body, lot_params, work.seed, mode)
+    # Log probabilities make an answer many times larger: room for each token and its
+    # alternatives, on top of the ordinary cap.
+    room = MAX_ANSWER_BYTES
+    if payload.get("logprobs"):
+        room += int(lot_params.get("max_tokens") or 0) * (1 + int(payload.get("top_logprobs") or 0)) * 400
     for attempt in range(1, delivery["retries"] + 2):
         started = datetime.now(UTC)
         retry_after = None
         try:
             body = fetch_json("POST", s.url or via.URL, deadline_s=delivery["timeout_s"],
                               body=payload, headers=via.headers(key, setup),
-                              max_bytes=MAX_ANSWER_BYTES)  # fmt: skip
+                              max_bytes=room)  # fmt: skip
         except OutsideError as error:
             # A clean refusal costs nothing. So does a connection that was never made.
             # Anything else may have been carried out: record the worst case.
@@ -118,6 +123,11 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
             elif answer["cost_usd"] > work.worst:
                 answer["flags"].append("cost_above_worst_case")
             again = refused in via.NOT_NOW
+            if answer["status"] == "ok":  # asked for and not given: say so on the response
+                if payload.get("logprobs") and not answer.get("logprobs"):
+                    answer["flags"].append("logprobs_not_returned")
+                if payload.get("return_token_ids") and not answer.get("token_ids"):
+                    answer["flags"].append("token_ids_not_returned")
         answer.update(attempt=attempt, started_at=started, ended_at=datetime.now(UTC))
         work.tries.append(_clean(answer, key))
         if not again or attempt > delivery["retries"]:
@@ -193,26 +203,53 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     return None
 
 
+MOVED = "kept in this response's own column"
+
+
+def _without_captured(raw, t: dict):
+    """The raw answer without what was stored in columns of its own, so log probabilities
+    and token ids are not kept twice."""
+    if not isinstance(raw, dict) or not (t.get("logprobs") or t.get("token_ids")
+                                         or t.get("prompt_token_ids")):  # fmt: skip
+        return raw
+    raw = dict(raw)
+    if t.get("prompt_token_ids") and "prompt_token_ids" in raw:
+        raw["prompt_token_ids"] = "kept beside this raw answer"
+    choices = raw.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        first = dict(choices[0])
+        if t.get("logprobs") and "logprobs" in first:
+            first["logprobs"] = MOVED
+        if t.get("token_ids") and "token_ids" in first:
+            first["token_ids"] = MOVED
+        raw["choices"] = [first, *choices[1:]]
+    return raw
+
+
 def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "sync",
             provider: str = openrouter.NAME) -> bool:  # fmt: skip
     """Store every try, release the money set aside, and say whether the request is answered."""
     response_id = None
     for t in work.tries:
         extra = {"flags": t["flags"]}
+        if t.get("prompt_token_ids"):
+            extra["prompt_token_ids"] = t["prompt_token_ids"]
         if t.get("raw") is not None:
-            extra["raw"] = t["raw"]
+            extra["raw"] = _without_captured(t["raw"], t)
         response_id = conn.execute(
             "INSERT INTO response (request_id, run_id, status, response_text, reasoning_text, "
             "finish_reason, error, prompt_tokens, completion_tokens, reasoning_tokens, cost_usd, "
             "cost_source, served_by, served_model, service_tier, started_at, ended_at, attempt, "
-            "extra) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
-            "%s, %s) RETURNING id",
+            "extra, logprobs, token_ids) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
             (work.request_id, run_id, t["status"], t.get("response_text"), t.get("reasoning_text"),
              t.get("finish_reason"), t.get("error"), t.get("prompt_tokens"),
              t.get("completion_tokens"), t.get("reasoning_tokens"),
              None if t["cost_usd"] is None else float(t["cost_usd"]), t.get("cost_source"),
              t.get("served_by"), t.get("served_model"), t.get("service_tier"), t["started_at"],
-             t["ended_at"], t["attempt"], json.dumps(extra, ensure_ascii=False)),
+             t["ended_at"], t["attempt"], json.dumps(extra, ensure_ascii=False),
+             None if not t.get("logprobs") else json.dumps(t["logprobs"], ensure_ascii=False),
+             t.get("token_ids") or None),
         ).fetchone()[0]  # fmt: skip
         telemetry.tried(provider, mode, t["status"], t["cost_usd"])
     ok = bool(work.tries) and work.tries[-1]["status"] == "ok"

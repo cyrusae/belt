@@ -7,7 +7,8 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
 
 WORKDIR /app
 # Dependencies first, so code edits reuse this layer from the builder's cache.
-COPY pyproject.toml uv.lock README.md ./
+# LICENSE and NOTICE are named in pyproject.toml, so the build needs them.
+COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
 RUN uv sync --frozen --no-dev --extra otel --no-install-project
 COPY src ./src
 # The schema, applied by `python -m belt.db` before the service starts.

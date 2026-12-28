@@ -149,6 +149,11 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
     bad = [k for k in params if provider is not None and k in provider.NOT_SENDABLE]
     if bad:
         raise NotAllowed(f"'params' may not set {', '.join(bad)} for {setup['api_provider']}.")
+    if provider is not None:
+        try:
+            provider.check_params(params)
+        except ValueError as error:
+            raise NotAllowed(str(error)) from error
     limit = params.get("max_tokens")
     if type(limit) is not int or not 0 < limit <= 200_000:
         raise NotAllowed("'params' must set max_tokens (a whole number up to 200,000): it is "
