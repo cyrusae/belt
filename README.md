@@ -2,7 +2,7 @@
 
 belt is the successor to [harness](https://github.com/cyrusae/harness): a service that sends lots of requests to chat-completion APIs with a person's approval, spend limits, and an archive of what was asked and what came back.
 
-`reference/harness/` is the code of the old harness (cyrusae/harness at commit 2cbfd1e), kept as a record of where belt came from: its source, its reference documentation and its configuration examples. Its tests, planning notes and status files are not included. belt does not import or run any of it.
+The old harness's code was kept in this repo, under `reference/harness/`, until belt no longer needed it beside it; it is in the history at the commit before this folder was removed.
 
 `tests/fixtures/harness_smoke/` holds the old harness's own small live runs, which belt's importer is tested against.
 
