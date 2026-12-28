@@ -27,11 +27,13 @@ KEY_ENV = "VLLM_API_KEY"
 MODES = ("sync",)
 NOT_NOW = (429, 503)
 SEED = True
-# Keys a lot may not set. Logprobs and token ids are not captured yet, so asking for them
-# would only be paid for in tokens and thrown away.
+# Keys a lot may not set. A lot may ask for `logprobs`, `top_logprobs` and
+# `return_token_ids`, which belt stores. `return_tokens_as_token_ids` is refused: it
+# rewrites every token as "token_id:N", and the ids are better asked for outright.
 NOT_SENDABLE = ("stream", "n", "tools", "tool_choice", "functions", "model", "messages",
-                "chat_template_kwargs", "chat_template", "logprobs", "top_logprobs",
-                "return_tokens_as_token_ids", "service_tier", "usage", "provider")  # fmt: skip
+                "chat_template_kwargs", "chat_template", "return_tokens_as_token_ids",
+                "prompt_logprobs", "logprob_token_ids", "echo", "service_tier", "usage",
+                "provider")  # fmt: skip
 FREE = {"prompt_usd": Decimal(0), "completion_usd": Decimal(0)}
 NO_CHARGE = "own hardware: no charge per request"
 
@@ -45,8 +47,9 @@ def check_setup(setup: dict) -> dict:
     if setup.get("inference_provider"):
         raise ValueError("A setup served by your own vLLM has no inference_provider: the "
                          "api_provider already says where it runs.")  # fmt: skip
-    if any(k in (setup.get("sampling") or {}) for k in NOT_SENDABLE):
-        raise ValueError(f"'sampling' may not set any of {', '.join(NOT_SENDABLE)}.")
+    capture = ("logprobs", "top_logprobs", "return_token_ids")  # asked for per lot
+    if any(k in (setup.get("sampling") or {}) for k in (*NOT_SENDABLE, *capture)):
+        raise ValueError(f"'sampling' may not set any of {', '.join((*NOT_SENDABLE, *capture))}.")
     precision, backend = setup.get("precision"), setup.get("backend")
     if not isinstance(precision, str) or not precision:
         raise ValueError("A setup served by your own vLLM must state 'precision' (bf16, fp8, "
@@ -64,6 +67,13 @@ def check_setup(setup: dict) -> dict:
     if revision is not None and (not isinstance(revision, str) or not 0 < len(revision) <= 200):
         raise ValueError("'weights_revision' is text, such as a Hugging Face commit.")
     return {"backend": backend, **({"weights_revision": revision} if revision else {})}
+
+
+def check_params(params: dict) -> None:
+    """Refuse lot parameters that cannot be sent as written. Raises ValueError."""
+    openrouter._check_capture(params)
+    if "return_token_ids" in params and type(params["return_token_ids"]) is not bool:
+        raise ValueError("'return_token_ids' is true or false.")
 
 
 def unsendable(request_body: dict) -> str | None:
