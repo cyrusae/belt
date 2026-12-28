@@ -23,6 +23,7 @@ build:
             path: Dockerfile
 manifests:
   rawYaml:
+    - k8s/networkpolicy.yaml
     - k8s/deployment.yaml
     - k8s/service.yaml
 deploy:

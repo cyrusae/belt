@@ -3,6 +3,9 @@
 #
 #   kubectl apply -f k8s/namespace.yaml -f k8s/dev-database.yaml
 #
+# Renovate does not watch this file: when production's Postgres image is bumped in
+# cyrusae/infra, bump imageName here to match.
+#
 # It holds test data only and has no backups. Deleting this object, or the belt-dev
 # namespace, deletes the data. Settings follow production's (infra apps/belt/database.yaml).
 apiVersion: postgresql.cnpg.io/v1
