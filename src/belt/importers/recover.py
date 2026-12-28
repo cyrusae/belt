@@ -33,7 +33,7 @@ def template_pattern(text: str) -> re.Pattern:
     """A regex matching any rendering of `text`; a repeated placeholder must repeat its value."""
     seen, out, pos = set(), [], 0
     for m in PLACEHOLDER.finditer(text):
-        out.append(re.escape(text[pos:m.start()]))
+        out.append(re.escape(text[pos : m.start()]))
         name = m.group(1)
         out.append(f"(?P={name})" if name in seen else f"(?P<{name}>.+?)")
         seen.add(name)
@@ -71,7 +71,7 @@ def skeleton(texts: list[str]) -> list:
             out.append(lines[0])
             continue
         prefix = os.path.commonprefix(lines)
-        suffix = os.path.commonprefix([x[len(prefix):][::-1] for x in lines])[::-1]
+        suffix = os.path.commonprefix([x[len(prefix) :][::-1] for x in lines])[::-1]
         out.append({"start": prefix, "end": suffix})
     return out
 
@@ -114,7 +114,9 @@ def recover_templates(conn: psycopg.Connection, project: str, prompts: Path | No
                 if all(pat.fullmatch(t.strip()) for t in texts)]  # fmt: skip
         if fits:
             name, text = fits[0]
-            tid = template_id(name, {"text": text, "blanks": sorted(set(PLACEHOLDER.findall(text)))})
+            tid = template_id(
+                name, {"text": text, "blanks": sorted(set(PLACEHOLDER.findall(text)))}
+            )
             stats["orders_matched_to_a_file"] += 1
             stats["orders_matching_several_files"] += len(fits) > 1
         else:
@@ -145,8 +147,12 @@ def model_slug(route_model_id: str, api_provider: str | None = None) -> str:
     return f"external/{s}" if api_provider == "external" else s
 
 
-def propose_models(conn: psycopg.Connection) -> Counter:
-    """(Re)propose identities for every setup whose model has not been reviewed."""
+def propose_models(conn: psycopg.Connection, reviewed_note: str | None = None) -> Counter:
+    """(Re)propose identities for every setup whose model has not been reviewed.
+
+    `reviewed_note` marks the result as reviewed. Use it only for a frozen data set whose
+    groupings a person has confirmed, and say who and when.
+    """
     stats: Counter = Counter()
     conn.execute(
         "UPDATE setup SET model_id = NULL WHERE model_id IN "
@@ -167,6 +173,11 @@ def propose_models(conn: psycopg.Connection) -> Counter:
             (model_id, tag, setup_id),
         )
         stats["setups_assigned"] += 1
+    if reviewed_note:
+        conn.execute(
+            "UPDATE model SET reviewed = true, basis = basis || '; ' || %s WHERE NOT reviewed",
+            (reviewed_note,),
+        )
     conn.commit()
     stats["models"] = conn.execute("SELECT count(*) FROM model").fetchone()[0]
     return stats
@@ -176,11 +187,16 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--project", required=True)
     p.add_argument("--prompts", type=Path, help="folder of template files with {placeholders}")
+    p.add_argument(
+        "--models-reviewed",
+        metavar="NOTE",
+        help="mark the proposed model identities as reviewed, with this note",
+    )
     args = p.parse_args(argv)
     with db.connect() as conn:
         db.migrate(conn)
         for name, stats in (("templates", recover_templates(conn, args.project, args.prompts)),
-                            ("models", propose_models(conn))):  # fmt: skip
+                            ("models", propose_models(conn, args.models_reviewed))):  # fmt: skip
             for key, n in sorted(stats.items()):
                 print(f"{name}: {key}: {n}")
     return 0

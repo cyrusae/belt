@@ -49,7 +49,7 @@ class Linker:
 
     def items(self, condition: str, like: str = "%"):
         return self.conn.execute(
-            'SELECT li.id, o.slug, li.item_key, q.body->\'messages\'->-1->>\'content\', li.request_id '
+            "SELECT li.id, o.slug, li.item_key, q.body->'messages'->-1->>'content', li.request_id "
             'FROM "order" o JOIN protocol p ON p.id = o.protocol_id '
             "JOIN lot l ON l.order_id = o.id JOIN lot_item li ON li.lot_id = l.id "
             "JOIN request q ON q.id = li.request_id WHERE p.project_id = %s "
@@ -154,7 +154,7 @@ class Linker:
         )  # fmt: skip
         named = defaultdict(set)  # (word, normalised candidate) -> verdict response ids
         for word, response_id, text in self.conn.execute(
-            'SELECT split_part(li.item_key, \'|\', 3), r.id, r.response_text FROM "order" o '
+            "SELECT split_part(li.item_key, '|', 3), r.id, r.response_text FROM \"order\" o "
             "JOIN protocol p ON p.id = o.protocol_id JOIN lot l ON l.order_id = o.id "
             "JOIN lot_item li ON li.lot_id = l.id "
             "JOIN response r ON r.request_id = li.request_id AND r.status = 'ok' "

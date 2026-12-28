@@ -123,28 +123,23 @@ class Upstream:
         return setup_id, lot_id, run_id
 
     def _store(self, ids, rows: list[dict], sources: dict | None = None) -> dict:
-        """rows: item_key, sample, extra, source_key. Returns (item_key, sample) -> response id."""
-        setup_id, lot_id, run_id = ids
+        """rows: item_key, sample, extra, file. Returns (item_key, sample) -> response id.
+
+        These responses have no request: belt never sent anything for them.
+        """
+        _, lot_id, run_id = ids
         out = {}
         for row in rows:
-            digest = hashlib.sha256(
-                f"{lot_id}|{row['item_key']}|{row['sample']}".encode()
-            ).hexdigest()
-            request_id = self._one(
-                "INSERT INTO request (project_id, setup_id, hash_scheme, request_hash, "
-                "sample_index) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-                (self.project_id, setup_id, SCHEME, digest, row["sample"]),
-            )
             response_id = self._one(
-                "INSERT INTO response (request_id, run_id, status, extra) "
+                "INSERT INTO response (source_file_id, run_id, status, extra) "
                 "VALUES (%s, %s, 'ok', %s) RETURNING id",
-                (request_id, run_id, _js(row["extra"])),
+                (row["file"], run_id, _js(row["extra"])),
             )
             source = (sources or {}).get((row["item_key"], row["sample"]))
             item_id = self._one(
-                "INSERT INTO lot_item (lot_id, request_id, item_key, sample_index, "
-                "source_response_id) VALUES (%s, %s, %s, %s, %s) RETURNING id",
-                (lot_id, request_id, row["item_key"], row["sample"], source),
+                "INSERT INTO lot_item (lot_id, item_key, sample_index, source_response_id) "
+                "VALUES (%s, %s, %s, %s) RETURNING id",
+                (lot_id, row["item_key"], row["sample"], source),
             )
             self.conn.execute(
                 "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
@@ -178,12 +173,13 @@ class Upstream:
             rows = []
             for path in sorted(gen_dir.glob(f"{model}_run_*.csv")):
                 sample = int(re.search(r"_run_(\d+)\.csv$", path.name).group(1))
-                self.file(path)
+                file_id = self.file(path)
                 for r in _rows(path):
                     extra = {"properties": _list(r["properties"]), "parsed_only": True}
                     if r.get("response"):
                         extra["response"] = r["response"]
-                    rows.append({"item_key": r["word"].strip(), "sample": sample, "extra": extra})
+                    rows.append({"item_key": r["word"].strip(), "sample": sample, "extra": extra,
+                                 "file": file_id})  # fmt: skip
             ids = self._order(f"upstream-gen-{model}", model, "elicitation", len(rows),
                               f"upstream:generations/exp1/{model}", {"subject": model})  # fmt: skip
             if ids is None:
@@ -193,12 +189,14 @@ class Upstream:
             stats["models"] += 1
 
             coded = []
-            for path in sorted((self.root / EXP / "coded_generations" / "exp1" / model).glob("*.csv")):
+            for path in sorted(
+                (self.root / EXP / "coded_generations" / "exp1" / model).glob("*.csv")
+            ):
                 m = re.search(r"_coded_with_(.+)_run_(\d+)\.csv$", path.name)
-                self.file(path)
+                file_id = self.file(path)
                 for r in _rows(path):
                     coded.append({
-                        "item_key": r["word"].strip(), "sample": int(m.group(2)),
+                        "item_key": r["word"].strip(), "sample": int(m.group(2)), "file": file_id,
                         "extra": {"properties": _list(r["properties"]), "codes": _list(r["codes"]),
                                   "frequencies": _list(r["frequencies"]), "parsed_only": True},
                     })  # fmt: skip

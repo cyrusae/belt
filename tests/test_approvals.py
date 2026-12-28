@@ -1,5 +1,6 @@
 """Approval pipeline tests with a stand-in for the bot. Need Postgres."""
 
+import re
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -13,8 +14,14 @@ NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
 
 
 class FakeBot:
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, too_long=False):
         self.asks, self.notices, self.statuses, self.threads, self.fail = [], [], [], [], fail
+        self.too_long = too_long
+
+    def preview_ask(self, ask):
+        if self.too_long and not any(s.get("place") == "thread" for s in ask["sections"]):
+            raise BotError("approval bot answered 422: computed content needs 2400 characters", 422)
+        return {"body_chars": 100, "body_limit": 2000}
 
     def post_ask(self, ask):
         if self.fail:
@@ -32,6 +39,21 @@ class FakeBot:
     def post_thread(self, message_id, channel_id, sections):
         self.threads.append((message_id, sections))
         return {"thread_id": "t1"}
+
+
+def flat(section) -> str:
+    """A section's content as text, whichever of rtfc's shapes it uses."""
+
+    def fact(f):
+        return " ".join(str(f[k]) for k in ("label", "value", "note") if f.get(k))
+
+    if "text" in section:
+        return section["text"]
+    if "facts" in section:
+        return "\n".join(fact(f) for f in section["facts"])
+    return "\n".join(
+        r["title"] + ": " + " · ".join(fact(f) for f in r["facts"]) for r in section["rows"]
+    )
 
 
 def tap(request_id, digest, action="approve", user="42"):
@@ -83,6 +105,14 @@ def test_nothing_may_start_until_a_tap_approves(conn, lots):  # noqa: F811
     assert [b["action"] for b in card["buttons"]] == ["approve", "deny"]
     assert card["why"] == [{"provenance": "fresh", "text": "smoke test"}]
     assert all(s["provenance"] == "computed" for s in card["sections"])
+    # Each section uses exactly one of rtfc's shapes, and belt sends no markup in them.
+    assert all(sum(k in s for k in ("text", "facts", "rows")) == 1 for s in card["sections"])
+    assert [s["title"] for s in card["sections"][:2]] == ["Plan", "Lots"]
+    assert "facts" in card["sections"][0] and len(card["sections"][1]["rows"]) == len(lots)
+    money = [f for f in card["sections"][0]["facts"] if f["role"] == "money"]
+    assert money[0] == {"value": "$5.00", "role": "money", "label": "Ceiling",
+                        "note": "allocations $4.00"}  # fmt: skip
+    assert not re.search(r"[*`_]{2}|`", flat(card["sections"][0]))
     assert all(s.get("place", "card") == "card" for s in card["sections"])  # 4 lots fit
 
     out = approvals.handle_tap(conn, tap(request_id, digest), now=NOW)
@@ -100,7 +130,9 @@ def test_stale_and_repeat_taps_change_nothing(conn, lots):  # noqa: F811
     request_id, digest = asked(conn, bot, plan(conn, lots))
     assert approvals.handle_tap(conn, tap(request_id, "0" * 64), now=NOW)["status"] == "stale card"
     assert count(conn, "SELECT count(*) FROM approval_request WHERE status = 'pending'") == 1
-    assert approvals.handle_tap(conn, tap(request_id, digest, "deny"), now=NOW)["status"] == "denied"
+    assert (
+        approvals.handle_tap(conn, tap(request_id, digest, "deny"), now=NOW)["status"] == "denied"
+    )
     again = approvals.handle_tap(conn, tap(request_id, digest, "approve"), now=NOW)
     assert again["status"] == "denied" and "Already denied" in again["detail"]
     assert not approvals.may_start(conn, lots[0])[0]
@@ -142,7 +174,7 @@ def test_an_edit_is_a_superseding_plan_with_a_diff(conn, lots):  # noqa: F811
     new_request, new_digest = asked(conn, bot, second)
     titles = [s["title"] for s in bot.asks[-1]["sections"]]
     assert f"Changes since plan {first}" in titles and "Earlier decisions" in titles
-    changes = next(s["text"] for s in bot.asks[-1]["sections"] if s["title"].startswith("Changes"))
+    changes = next(flat(s) for s in bot.asks[-1]["sections"] if s["title"].startswith("Changes"))
     assert "ceiling $5.00 -> $8.00" in changes and "removed:" in changes
     # The old approval no longer counts, and its card says so.
     assert conn.execute("SELECT status, superseded_by FROM approval_request WHERE id = %s",
@@ -169,7 +201,9 @@ def test_an_unposted_request_does_not_linger(conn, lots):  # noqa: F811
     plan_id = plan(conn, lots)
     with pytest.raises(BotError):
         approvals.request_approval(conn, FakeBot(fail=True), plan_id, now=NOW)
-    assert conn.execute("SELECT status FROM plan WHERE id = %s", (plan_id,)).fetchone()[0] == "draft"
+    assert (
+        conn.execute("SELECT status FROM plan WHERE id = %s", (plan_id,)).fetchone()[0] == "draft"
+    )
     assert count(conn, "SELECT count(*) FROM approval_request WHERE status = 'pending'") == 0
 
 
@@ -186,6 +220,7 @@ def test_cancel_is_loud(conn, lots):  # noqa: F811
     approvals.cancel_plan(conn, bot, plan_id, "wrong prompt file", {"agent": "claude"})
     assert bot.notices[0]["title"] == f"Plan {plan_id} cancelled"
     assert bot.notices[0]["why"][0]["text"] == "wrong prompt file"
+    assert bot.notices[0]["reply_to"] == "m1"  # under the plan's own card
     assert not approvals.may_start(conn, lots[0])[0]
 
 
@@ -198,7 +233,7 @@ def test_registration_needs_a_tap(conn, lots):  # noqa: F811
     conn.commit()
     request_id = approvals.request_registration(conn, bot, protocol_id, "pilot", now=NOW)
     digest = bot.asks[0]["content_hash"]
-    assert "none (no patches" in bot.asks[0]["sections"][0]["text"]
+    assert "Recovery clauses 0 no patches" in flat(bot.asks[0]["sections"][0])
     assert conn.execute("SELECT registered_at FROM protocol WHERE id = %s",
                         (protocol_id,)).fetchone()[0] is None  # fmt: skip
     with pytest.raises(approvals.NotAllowed, match="already has a registration request"):
@@ -217,3 +252,31 @@ def test_shared_name_keeps_only_what_tells_lots_apart():
     assert approvals.shared_name(names) == ("exp1-gen-", "-gpv-ftm")
     assert approvals.shared_name(["alpha", "beta"]) == ("", "")
     assert approvals.shared_name(["only-one"]) == ("", "")
+
+
+def test_a_long_plan_gets_a_summary_card_and_every_lot_in_the_thread(conn, lots, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(approvals, "CARD_LOT_LINES", 3)
+    bot = FakeBot()
+    asked(conn, bot, plan(conn, lots))
+    sections = bot.asks[0]["sections"]
+    summary = next(s for s in sections if s["title"].startswith(f"{len(lots)} lots across"))
+    assert summary["title"] == f"{len(lots)} lots across 3 models (each listed in the thread)"
+    assert "lab/coder: 2 lots · $2.00" in flat(summary)
+    threaded = [s for s in sections if s.get("place") == "thread"]
+    assert sum(len(s["rows"]) for s in threaded) == len(lots)
+    assert " items" not in flat(summary)  # never split between card and thread
+
+
+def test_a_card_the_bot_says_is_too_long_falls_back_to_the_summary(conn, lots):  # noqa: F811
+    bot = FakeBot(too_long=True)
+    asked(conn, bot, plan(conn, lots))
+    sections = bot.asks[0]["sections"]
+    assert sum(len(s["rows"]) for s in sections if s.get("place") == "thread") == len(lots)
+    assert any(s["title"].endswith("(each listed in the thread)") for s in sections)
+
+
+def test_budgets_round_up_and_spent_money_never_reads_as_nothing():
+    assert approvals._money("0.0002") == "$0.01" and approvals._money("1.001") == "$1.01"
+    assert approvals._money(0) == "$0.00" and approvals._money("0.01") == "$0.01"
+    assert approvals._spent("0.00005") == "under $0.01" and approvals._spent(0) == "$0.00"
+    assert approvals._spent("0.014") == "$0.01" and approvals._spent("1234.565") == "$1,234.57"

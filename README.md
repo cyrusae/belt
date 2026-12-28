@@ -1,37 +1,119 @@
 # belt
 
-belt is the successor to [harness](https://github.com/cyrusae/harness): a service for running batches against chat-completion APIs (OpenRouter, Anthropic and others), with approvals, spend checkpoints and an archive of what was asked for and what was sent.
+belt is the successor to [harness](https://github.com/cyrusae/harness): a service that sends lots of requests to chat-completion APIs with a person's approval, spend limits, and an archive of what was asked and what came back.
 
 `reference/harness/` is a copy of cyrusae/harness at commit 2cbfd1e, kept so the original code is easy to read while belt is written. The harness repo itself stays as the archive and is not changed from here.
 
 ## Status
 
-belt does not send model requests yet. What exists:
+belt sends requests through OpenRouter, one ordinary request at a time, under a plan a person approved. The first live run was on 2026-12-26 (ten requests; belt's recorded cost matched OpenRouter's).
+
+What exists:
 
 - **The data model** (`migrations/`) and importers that backfill runs made with the old harness (`src/belt/importers/`).
-- **Plans and approvals** (`src/belt/approvals.py`): a plan lists lots, an allocation for each and a ceiling; belt asks through the approval bot ([rtfc](../rtfc)) and only a tap forwarded by the bot approves.
-- **An HTTP API for agents** (`src/belt/api.py`): create a plan, ask, cancel, look. No route approves.
+- **Plans and approvals** (`src/belt/approvals.py`). A plan lists lots, an allocation for each, how each is sent, and a ceiling. belt asks through the approval bot (rtfc, a separate service) and only a tap forwarded by the bot approves.
+- **Submitting work** (`src/belt/submit.py`): a protocol draft, and a lot of requests frozen and hashed under an order.
+- **The runner** (`src/belt/runner.py`), the only code that spends money. Before each request it sets aside that request's worst-case cost; money spent plus money set aside never passes the lot's allocation or the plan's ceiling. Every try is stored.
+- **Seals, dependencies and holds** (`src/belt/checkpoints.py`). A lot seals when every item has an answer; a lot that depends on another waits for its seal; a lot marked "hold after" stops the plan for a look when it seals.
+- **Pausing and asking.** When a lot's requests keep failing, belt pauses that lot and asks a person: resume, keep paused, or halt.
+- **Grants** (`src/belt/grants.py`). A person can approve, in advance, a small amount of scratch work by one client for a limited time. Plans that fit start without a card of their own and are announced; the grant's card keeps a Revoke button.
+- **Flex sending.** A plan can send a lot on OpenRouter's cheaper tier. belt flags any answer not served on it and never changes tier by itself.
+- **Batch sending** (`src/belt/batch.py`) through OpenRouter's Batch API. All the money is set aside before the batch is submitted, the batch id is stored at once, and the provider's one cost for the batch is shared across the answers by token count. A batch already submitted cannot be recalled: pausing or cancelling stops nothing at the provider. If belt restarts while a batch is out, it picks the batch up again within five minutes.
+- **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
+- **Stopping without the approval bot.** Starting needs a person's tap; stopping never needs the bot. A cancel takes effect at once, and what belt owes the channel (a notice, a card's new footer, a pause question) is kept and delivered when the bot can be reached. `python -m belt.stop` lets the owner see what could send, cancel a plan, or pause everything, with no agent.
+- **A check of each route before asking** (`src/belt/routes.py`): OpenRouter's listing says whether the pinned provider serves the model, and at what precision where it states one. That precision is recorded on the plan and on each run, since no response reports it.
+- **A break-glass page** (`src/belt/panel.py`) at `/panel`, for a phone: what is running, what it has spent, and buttons to pause everything, cancel a plan or halt a lot. It can stop anything and start nothing, shows no prompts or answers, and needs neither the bot nor an agent. Off unless `BELT_PANEL=on`. In production Cloudflare Access signs you in, and belt checks that sign-in itself on every request, so reaching the address some other way is not enough.
+- **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
+- **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
+- **MCP tools** (`src/belt/mcp_server.py`): the same routes as tools, one per route, for agent clients that speak MCP. Start it as a command with `BELT_URL` and the agent's own `BELT_TOKEN`: `uv run python -m belt.mcp_server`.
+
+Not built yet:
+
+- Providers other than OpenRouter.
+- Recovery clauses and amendments.
+- Telemetry.
+- A production deployment. The dev copy runs on the cluster (`belt-dev`); production's database exists (cyrusae/infra `apps/belt`) and belt has not moved to it.
 
 The design lives in Notion under Homelab, "belt: design notes".
 
+## How work goes through belt
+
+1. The owner creates a project: `uv run python -m belt.submit <slug>`.
+2. An agent drafts a protocol and asks for it to be registered. A person taps.
+3. The agent submits a lot: the requests, the setup (model, provider pin, sampling) and an output limit.
+4. The agent creates a plan listing lots and asks for approval. A person taps.
+5. The agent starts a run. belt sends what has no answer yet and records every try.
+
+| Route | What it does |
+| --- | --- |
+| `POST /protocols` | Draft a protocol |
+| `POST /protocols/{id}/request-registration` | Ask a person to register it as scratch, pilot or main |
+| `POST /lots` | Freeze a set of requests as a lot |
+| `GET /lots/{id}/estimate` | What the lot could cost |
+| `POST /plans` | Record a plan as a draft |
+| `POST /plans/{id}/request-approval` | Post the plan's card, after checking with OpenRouter's listing that each lot's route is served. With `?grant_id=`, start under a grant if the plan fits it. `?expires_in_minutes=` changes the 24-hour wait |
+| `POST /grants`, `GET /grants/{id}` | Ask for a grant; see what is left of it |
+| `POST /plans/{id}/cancel` | Stop a plan. Takes effect at once, needs no bot, and says what is still outstanding; the notice follows |
+| `GET /plans/{id}`, `GET /approvals` | Where things stand |
+| `GET /lots/{id}/may-start` | Whether a run may send now, and why not |
+| `POST /lots/{id}/run`, `GET /runs/{id}` | Start a run; follow it |
+| `POST /lots/{id}/ask-again` | Re-post a pause question that could not be posted |
+| `GET /projects/{slug}/orders`, `/spend` | Find lots; what was spent |
+| `GET /lots/{id}`, `/stats`, `/answers`, `/repeats` | Look at a lot |
+| `POST /approvals/taps` | For the approval bot only |
+
+A plan may set, per lot, how it is sent. What it leaves out gets the default, and the card shows all four and marks any that were changed.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `concurrency` | 4 | Requests at a time |
+| `pause_after` | 5 | Failures in a row before the lot pauses |
+| `retries` | 2 | Retries of a 429, a 503 or a connection that was never made |
+| `timeout_s` | 300 | Seconds one request may take |
+
 ## Development
 
-`skaffold dev` builds the image on the BuildKit pod on Babbage, pushes it to `registry.dawnfire.casa`, deploys it to the `belt-dev` namespace and forwards http://localhost:8000. It rebuilds and redeploys when anything the image is built from changes. Ctrl-C deletes what it deployed, namespace included (`--cleanup=false` keeps it).
+belt's dev copy runs on the homelab cluster in the `belt-dev` namespace, using the one approval bot (`rtfc`, which keeps the dev copy's cards in their own channel). It has its own small database and knows itself to the bot as the caller `belt-dev`.
 
-One-time setup on the machine you run it from:
+Once, on the machine you deploy from:
 
 1. The `babbage` buildx builder and `docker login registry.dawnfire.casa`, as in cyrusae/infra `infrastructure/buildkit/README.md`.
 2. `brew install skaffold`.
 3. `kubectl config current-context` pointing at the homelab cluster. Skaffold deploys wherever kubectl points.
 
+Once, on the cluster (these are not Skaffold's, so they outlive it):
+
+```sh
+kubectl apply -f k8s/namespace.yaml -f k8s/dev-database.yaml   # namespace and a 5Gi Postgres 19
+# the two bot tokens and, to send anything, an OpenRouter key: see k8s/secret.example.yaml
+```
+
+The dev database holds test data only and has no backups. Deleting the `belt-dev` namespace deletes it.
+
 Then:
 
 ```sh
-skaffold dev                 # build, deploy, watch, forward :8000
-curl localhost:8000/healthz  # {"status":"ok"}
+skaffold dev                 # build, deploy, watch, forward :8000; Ctrl-C removes belt only
 skaffold run                 # build and deploy once, leave it running
-skaffold delete              # remove it
+skaffold delete              # remove belt; the namespace, database and secret stay
+curl localhost:8000/healthz  # {"status":"ok"}
 ```
+
+The schema is brought up to date each time the pod starts. To run a belt command against the dev database: `kubectl -n belt-dev exec deploy/belt -c belt -- python -m belt.clients add <name> --write`.
+
+### Releasing to production
+
+Production runs from cyrusae/infra (`apps/belt`), which pins an image by belt's commit. From a clean checkout of the commit to release:
+
+```sh
+TAG=$(git rev-parse --short HEAD)
+docker buildx build --builder babbage --platform linux/amd64 \
+  -t registry.dawnfire.casa/belt:$TAG --push .
+```
+
+Then set `newTag` in infra's `apps/belt/kustomization.yaml` to `$TAG` and merge. The pod applies any new migrations before the service starts.
+
+rtfc's own `skaffold dev` also forwards to localhost:8000, so run only one of the two in the foreground, or change one port.
 
 The nodes pull from the registry with the credentials in `/etc/rancher/k3s/registries.yaml` (the `k3s_registry` Ansible role), so the manifests need no image pull secret.
 
@@ -50,25 +132,45 @@ The importer reads a repo that used the old harness (`runs/<batch>/<timestamp>/`
 
 Tests that touch the database need that Postgres and are skipped without it.
 
-### Approvals
+### Approvals and settings
 
 belt talks to the approval bot over HTTP, and the bot calls belt back when a button is tapped.
 
 | Variable | Meaning |
 | --- | --- |
+| `BELT_DSN` | The database. Default `postgresql://belt:belt@localhost:54329/belt` |
 | `BELT_BOT_URL` | The bot's address, e.g. `http://rtfc.rtfc.svc:8000` |
 | `BELT_BOT_TOKEN` | belt's token for the bot (rtfc's `RTFC_TOKEN_BELT`) |
 | `BELT_TAP_TOKEN` | What the bot presents when delivering a tap to `POST /approvals/taps` (rtfc's `RTFC_TAP_TOKEN_BELT`). Unset means taps are refused |
+| `BELT_CALLER_NAME` | The name rtfc knows belt by. Default `belt`. Taps addressed to another name are refused |
+| `BELT_ROUTE_CHECK` | `off` skips the check of who serves a model before a plan is posted. Default on |
+| `BELT_PANEL` | `on` serves the break-glass page at `/panel`. Default off |
+| `BELT_PANEL_HOST` | If set, the page answers only for this host name |
+| `BELT_PANEL_ACCESS_TEAM` | The Cloudflare Access team name. Set: every request to the page must carry a sign-in Access issued. Unset (the dev copy): no sign-in check |
+| `BELT_PANEL_ACCESS_AUD` | The Access application's audience tag. With a team set and this missing, the page refuses everyone |
+| `BELT_PANEL_ACCESS_EMAILS` | Optional: only these addresses, comma-separated |
+| `BELT_PANEL_TRUST_DIRECT` | `on` lets in a request that did not come through Cloudflare at all (the home network or the tailnet) with no sign-in. Default off |
+| `OPENROUTER_API_KEY` | The runner's key. Give it a low credit limit on OpenRouter's side |
 
 Agents authenticate with their own tokens, made with `uv run python -m belt.clients add <name> [--write] [--project <slug>]`. A token without `--write` can only read.
 
 The service checks once a minute for requests nobody answered in time and closes them.
 
-Not built yet: anything that sends requests to a model, cost estimates, grants, and recovery clauses. This has not been run against a live bot.
+belt estimates what a lot could cost from prices on record (`uv run python -m belt.prices fetch-openrouter`, or `set` to enter one by hand). The worst case counts one input token per two bytes and the whole output limit; it is the same figure the runner sets aside. A plan that leaves out a lot's allocation gets belt's worst case for it.
 
 Tests and lint run locally:
 
 ```sh
 uv run pytest
 uv run ruff check .
+```
+
+`tests/hostile.py` is a server that answers badly on purpose: cut-off bodies, HTML with a
+200, a megabyte of nulls, a body that arrives one byte at a time, a compressed bomb.
+Everything belt reads from another service is tested against it (`tests/test_hostile.py`),
+and all of it is read through `belt.outside.fetch_json`. To point a running belt at it:
+
+```sh
+uv run python -m tests.hostile --list
+uv run python -m tests.hostile --port 8666 --scenario drip_body
 ```

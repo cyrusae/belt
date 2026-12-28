@@ -52,7 +52,9 @@ def test_classify_uses_first_matching_rule():
     assert classify("reasoning-probe", rules) == "probe"
     assert classify("exp1_code", rules) == "coding"
     assert classify("exp1_gen", rules) == "elicitation"
-    assert classify("jev_coder", [("^jev_bench", "calibration")], "jev_bench_paper") == "calibration"
+    assert (
+        classify("jev_coder", [("^jev_bench", "calibration")], "jev_bench_paper") == "calibration"
+    )
 
 
 def test_import_smoke_runs(conn):
@@ -63,18 +65,24 @@ def test_import_smoke_runs(conn):
     assert count(conn, "SELECT count(*) FROM run_item") == report.run_items
     assert count(conn, "SELECT count(*) FROM run_item WHERE response_id IS NULL") == 0
     # A cached row's response was collected by a different, earlier run.
-    assert count(
-        conn,
-        "SELECT count(*) FROM run_item i JOIN response r ON r.id = i.response_id "
-        "WHERE i.outcome = 'cached' AND r.run_id = i.run_id",
-    ) == 0
+    assert (
+        count(
+            conn,
+            "SELECT count(*) FROM run_item i JOIN response r ON r.id = i.response_id "
+            "WHERE i.outcome = 'cached' AND r.run_id = i.run_id",
+        )
+        == 0
+    )
     # Two runs of identical content are two runs of one lot.
-    assert count(
-        conn,
-        'SELECT count(DISTINCT u.lot_id) FROM run u JOIN lot l ON l.id = u.lot_id '
-        'JOIN "order" o ON o.id = l.order_id WHERE o.slug = %s',
-        "live-anthropic-sync",
-    ) == 1
+    assert (
+        count(
+            conn,
+            "SELECT count(DISTINCT u.lot_id) FROM run u JOIN lot l ON l.id = u.lot_id "
+            'JOIN "order" o ON o.id = l.order_id WHERE o.slug = %s',
+            "live-anthropic-sync",
+        )
+        == 1
+    )
 
 
 def test_import_is_idempotent(conn):
@@ -139,6 +147,9 @@ def test_model_slug_groups_route_spellings():
     assert model_slug("anthropic/claude-haiku-5.5") == model_slug("claude-haiku-5-5")
     assert model_slug("deepseek-ai/DeepSeek-V4.1-Flash-1017") == "deepseek-v4-1-flash-1017"
     # A quantised build is its own model; so is anything from someone else's shipped data.
-    assert model_slug("lmstudio-community/Meta-Llama-3.1-70B-Instruct-GGUF:Q8_0") == "llama-3-1-70b-q8-0"
+    assert (
+        model_slug("lmstudio-community/Meta-Llama-3.1-70B-Instruct-GGUF:Q8_0")
+        == "llama-3-1-70b-q8-0"
+    )
     assert model_slug("meta-llama/llama-3.1-70b-instruct") == "llama-3-1-70b"
     assert model_slug("llama-3.1-70b", "external") == "external/llama-3-1-70b"
