@@ -48,7 +48,7 @@ The design lives in Notion under Homelab, "belt: design notes".
 | `POST /lots` | Freeze a set of requests as a lot |
 | `GET /lots/{id}/estimate` | What the lot could cost |
 | `POST /plans` | Record a plan as a draft |
-| `POST /plans/{id}/request-approval` | Post the plan's card. With `?grant_id=`, start under a grant if the plan fits it |
+| `POST /plans/{id}/request-approval` | Post the plan's card, after checking with OpenRouter's listing that each lot's route is served. With `?grant_id=`, start under a grant if the plan fits it. `?expires_in_minutes=` changes the 24-hour wait |
 | `POST /grants`, `GET /grants/{id}` | Ask for a grant; see what is left of it |
 | `POST /plans/{id}/cancel` | Stop a plan; always announced |
 | `GET /plans/{id}`, `GET /approvals` | Where things stand |
@@ -140,6 +140,7 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 | `BELT_BOT_TOKEN` | belt's token for the bot (rtfc's `RTFC_TOKEN_BELT`) |
 | `BELT_TAP_TOKEN` | What the bot presents when delivering a tap to `POST /approvals/taps` (rtfc's `RTFC_TAP_TOKEN_BELT`). Unset means taps are refused |
 | `BELT_CALLER_NAME` | The name rtfc knows belt by. Default `belt`. Taps addressed to another name are refused |
+| `BELT_ROUTE_CHECK` | `off` skips the check of who serves a model before a plan is posted. Default on |
 | `OPENROUTER_API_KEY` | The runner's key. Give it a low credit limit on OpenRouter's side |
 
 Agents authenticate with their own tokens, made with `uv run python -m belt.clients add <name> [--write] [--project <slug>]`. A token without `--write` can only read.
