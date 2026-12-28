@@ -21,6 +21,12 @@ What exists:
 - **Grants** (`src/belt/grants.py`). A person can approve, in advance, a small amount of scratch work by one client for a limited time. Plans that fit start without a card of their own and are announced; the grant's card keeps a Revoke button.
 - **Anthropic sending** (`src/belt/providers/anthropic.py`), one ordinary request at a time through the Messages API. Anthropic reports tokens and not money, so belt works the cost out from the tokens and the price on record (`python -m belt.prices set anthropic <model> --prompt … --completion …`, in dollars per million tokens) and says so on each response. belt never lets another model answer in place of the one asked for. The API version is part of the setup: a setup that sets temperature, top_p or top_k is sent on version 2023-06-01, which still takes them on the models that accept them; any other is sent on 2026-10-21, which rejects them on every model. Not built for Anthropic yet: batches, images, and a bill check. Tried only against a stand-in so far.
 - **Snapshots** (`src/belt/snapshot.py`): `python -m belt.snapshot <project> --out snapshots/` writes one project as one SQLite file, read at a single moment and written whole or not at all. It holds what was asked, every try and its answer, costs, plans and decisions, with two ready-made views (`answers`: one row per lot item with the answer that counts; `lot_summary`) and a table saying what each table is. Open it with any SQLite tool, or browse it with `uvx datasette snapshots/<project>.sqlite`. Left out by default: who approved and where, account names and key fingerprints (`--private` keeps them), and providers' raw answers (`--with-raw`). `--stamp` also writes a dated copy to keep with a paper. With `BELT_SNAPSHOT_DIR` set, the service rewrites each project's snapshot once a day, and only when the project has something new. Postgres stays the record; a snapshot is for reading.
+- **Sending to a model server you run or rent** (`src/belt/providers/vllm.py`, `src/belt/endpoints.py`): a vLLM server on a RunPod pod, a Modal app, a Kaggle notebook or a machine at home. belt sends requests to it and does nothing else to it; it does not start, stop or pay for it.
+    - A setup says where the model runs and pins what is served: `{"api_provider": "runpod_vllm", "model": "Qwen/Qwen3-14B", "precision": "bf16", "backend": "vllm 0.31.0", "weights_revision": "<commit>", "reasoning": {"thinking": false}}`. The provider is one of `runpod_vllm`, `modal_vllm`, `kaggle_vllm`, `home_vllm`.
+    - The address comes from an endpoint a person registers at a terminal: `python -m belt.endpoints add pod-a --provider runpod_vllm --model Qwen/Qwen3-14B --url https://… --key-env VLLM_API_KEY --hourly 1.89`. No route does this, because belt sends prompts there. An endpoint lapses after a day unless `--lasts` or `--permanent` says otherwise, since a rented pod's address is new each time and may later be someone else's. `list`, `check` and `retire` do what they say.
+    - Before each run belt asks the server what model it has loaded and which vLLM version it runs, keeps the answer with the run, and sends nothing if either differs from the setup.
+    - There is no price per request, so a plan bounds such a lot by `request_limit` and `token_limit` (output tokens) in place of dollars; left out, they cover the whole lot. The endpoint's hourly rate is shown on the card as advice, and the time a run took at that rate is kept with the run, apart from money spent.
+    - The server has to be reachable from where belt runs. A Kaggle notebook has no address of its own and needs a tunnel. Not captured yet: logprobs and token ids.
 - **Flex sending.** A plan can send a lot on OpenRouter's cheaper tier. belt flags any answer not served on it and never changes tier by itself.
 - **Batch sending** (`src/belt/batch.py`) through OpenRouter's Batch API. All the money is set aside before the batch is submitted, the batch id is stored at once, and the provider's one cost for the batch is shared across the answers by token count. A batch already submitted cannot be recalled: pausing or cancelling stops nothing at the provider. If belt restarts while a batch is out, it picks the batch up again within five minutes.
 - **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
@@ -33,7 +39,7 @@ What exists:
 
 Not built yet:
 
-- Providers other than OpenRouter and Anthropic.
+- Providers other than OpenRouter, Anthropic and your own vLLM servers.
 - Recovery clauses and amendments.
 - Telemetry.
 - A production deployment. The dev copy runs on the cluster (`belt-dev`); production's database exists (cyrusae/infra `apps/belt`) and belt has not moved to it.
@@ -165,6 +171,7 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 | `OPENROUTER_API_KEY` | The runner's key. Give it a low credit limit on OpenRouter's side |
 | `BELT_SNAPSHOT_DIR` | Where the service writes each project's SQLite snapshot. Unset: no scheduled snapshots |
 | `BELT_SNAPSHOT_EVERY_MIN` | Minutes between snapshot passes. Default 1440 (a day) |
+| `VLLM_API_KEY` | The key your own vLLM servers expect, if you start them with one. An endpoint names the variable its key is in, so there can be several |
 | `ANTHROPIC_API_KEY` | The runner's key for lots sent to Anthropic directly. Give its workspace a spend limit |
 
 Agents authenticate with their own tokens, made with `uv run python -m belt.clients add <name> [--write] [--project <slug>]`. A token without `--write` can only read.

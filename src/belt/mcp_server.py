@@ -176,6 +176,11 @@ async def submit_lot(project: str, protocol: str, order: str, setup: dict, items
 
     setup: {"api_provider": "openrouter", "model": "<id as OpenRouter spells it>",
     "inference_provider": "<pin, optional>", "sampling": {"temperature": 0}, "reasoning": ...}.
+    Or, for a vLLM server the researcher runs or rents: {"api_provider": "runpod_vllm" (or
+    modal_vllm, kaggle_vllm, home_vllm), "model": "<id the server answers to>", "precision":
+    "bf16", "backend": "vllm 0.31.0", "weights_revision": "<commit>", "reasoning":
+    {"thinking": false}}. A person must have registered the server; you cannot give an address.
+    Its plan takes request_limit and token_limit per lot in place of allocation_usd.
     Or, for Anthropic directly: {"api_provider": "anthropic", "model": "claude-haiku-5-5",
     "reasoning": {"effort": "low"}}; no pin, no seed, text only, sync only. Current models
     reject temperature, top_p and top_k, so leave "sampling" out unless the model takes them.
@@ -193,7 +198,8 @@ async def create_plan(project: str, lots: list[dict], ceiling_usd: str,
                       supersedes: int | None = None, model: str | None = None) -> dict:  # fmt: skip
     """Record a plan as a draft. Asks nobody; call request_approval when it is final.
 
-    lots: [{"lot_id": 1, "allocation_usd": "0.50" (left out: belt's worst case),
+    lots: [{"lot_id": 1, "allocation_usd": "0.50" (left out: belt's worst case; for a lot
+    on the researcher's own hardware give request_limit and token_limit, or neither),
     "depends_on": [lot ids that must seal first], "hold_after": false,
     "mode": "sync" or "flex", "delivery": {"concurrency": 4, "pause_after": 5,
     "retries": 2, "timeout_s": 300} (any left out get these defaults)}].

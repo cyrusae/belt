@@ -99,6 +99,10 @@ class PlanLot(BaseModel):
     depends_on: list[int] = []
     hold_after: bool = False
     mode: Literal["sync", "flex", "batch"] = "sync"
+    # Only for a lot on your own hardware, which has no price per request: how many
+    # requests may be sent and how many output tokens produced. Left out: all of the lot.
+    request_limit: int | None = Field(default=None, gt=0)
+    token_limit: int | None = Field(default=None, gt=0)
     # Any of concurrency, pause_after, retries, timeout_s. What is left out gets belt's
     # default; the card shows all four and marks any that were changed.
     delivery: dict = {}

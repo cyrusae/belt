@@ -32,7 +32,7 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import checkpoints, db, outbox, prices, providers, routes, telemetry
+from belt import checkpoints, db, endpoints, outbox, prices, providers, routes, telemetry
 from belt.approvals import NotAllowed, deliver_owed, start_refusal
 from belt.bot import Bot
 from belt.outside import OutsideError, fetch_json
@@ -68,6 +68,7 @@ class _Work:
     seed: int | None
     lot_item_ids: list[int]
     worst: Decimal
+    tokens: int = 0  # the output limit, for a lot bounded by tokens and not by money
     tries: list[dict] = field(default_factory=list)
 
 
@@ -135,7 +136,7 @@ def _covering_plan(conn: psycopg.Connection, lot_id: int):
 
 
 def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
-             amount: Decimal) -> str | None:  # fmt: skip
+             amount: Decimal, tokens: int = 0) -> str | None:  # fmt: skip
     """Set `amount` aside for one request, or say why not. One transaction, holding the
     plan's row, so two runs under one plan cannot both take the last of the ceiling."""
     status, ceiling = conn.execute(
@@ -144,8 +145,9 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     if status != "approved":
         conn.rollback()
         return f"plan_{status}"
-    allocation, lot_state = conn.execute(
-        "SELECT allocation_usd, state FROM plan_lot WHERE plan_id = %s AND lot_id = %s",
+    allocation, lot_state, request_limit, token_limit = conn.execute(
+        "SELECT allocation_usd, state, request_limit, token_limit FROM plan_lot "
+        "WHERE plan_id = %s AND lot_id = %s",
         (plan_id, lot_id),
     ).fetchone()
     if lot_state != "active":  # halted or paused by a person while this run was sending
@@ -164,7 +166,29 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     if in_plan + amount > ceiling:
         conn.rollback()
         return "stopped_ceiling"
-    conn.execute("UPDATE run SET reserved_usd = reserved_usd + %s WHERE id = %s", (amount, run_id))
+    if token_limit is not None:
+        # A lot on the researcher's own hardware: bounded by requests and output tokens.
+        # A try whose answer could not be read counts as the whole output limit; a clean
+        # refusal counts as nothing.
+        used_tokens, used_requests = conn.execute(
+            "SELECT COALESCE(sum(CASE WHEN x.completion_tokens IS NOT NULL "
+            "THEN x.completion_tokens WHEN x.cost_source LIKE 'assumed worst case%%' THEN %s "
+            "ELSE 0 END), 0), count(DISTINCT x.request_id) FILTER (WHERE x.status = 'ok' "
+            "OR x.cost_source IS NOT NULL) FROM run r JOIN response x ON x.run_id = r.id "
+            "WHERE r.plan_id = %s AND r.lot_id = %s",
+            (tokens, plan_id, lot_id),
+        ).fetchone()
+        flying = conn.execute(
+            "SELECT COALESCE(sum(reserved_tokens), 0) FROM run WHERE plan_id = %s AND lot_id = %s",
+            (plan_id, lot_id),
+        ).fetchone()[0]
+        if used_tokens + flying + tokens > token_limit \
+                or used_requests + (flying // tokens if tokens else 0) + 1 > request_limit:  # fmt: skip
+            conn.rollback()
+            return "stopped_limit"
+    conn.execute(
+        "UPDATE run SET reserved_usd = reserved_usd + %s, reserved_tokens = reserved_tokens + %s "
+        "WHERE id = %s", (amount, tokens if token_limit is not None else 0, run_id))  # fmt: skip
     conn.commit()
     return None
 
@@ -200,8 +224,9 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
             (run_id, lot_item_id, "ok" if ok else "error", response_id),
         )
     conn.execute(
-        "UPDATE run SET reserved_usd = GREATEST(reserved_usd - %s, 0) WHERE id = %s",
-        (work.worst, run_id),
+        "UPDATE run SET reserved_usd = GREATEST(reserved_usd - %s, 0), "
+        "reserved_tokens = GREATEST(reserved_tokens - %s, 0) WHERE id = %s",
+        (work.worst, work.tokens, run_id),
     )
     conn.commit()
     return ok
@@ -211,6 +236,9 @@ STOPPED = {
     "stopped_allocation": "The next request could pass this lot's allocation. Sending it needs "
                           "a superseding plan with a larger allocation, and approval.",
     "stopped_ceiling": "The next request could pass the plan's ceiling.",
+    "stopped_limit": "The next request could pass this lot's limit of requests or output "
+                     "tokens. Sending it needs a superseding plan with a larger limit, and "
+                     "approval.",
     "plan_paused": "The plan was paused. Requests already sent were allowed to finish.",
     "plan_cancelled": "The plan was cancelled. Requests already sent were allowed to finish.",
     "submit_refused": "The provider refused the batch. Nothing was sent.",
@@ -252,7 +280,7 @@ def run_lot(lot_id: int, bot: Bot | None = None, settings: Settings | None = Non
             # the answers are still coming and can be collected by running the lot again.
             conn.execute(
                 "UPDATE run SET state = 'crashed', status = 'incomplete', ended_at = now(), "
-                "reserved_usd = 0 WHERE id = %s AND state <> 'submitted'",
+                "reserved_usd = 0, reserved_tokens = 0 WHERE id = %s AND state <> 'submitted'",
                 (run_id,),
             )
             conn.execute("UPDATE run SET note = %s WHERE id = %s",
@@ -307,7 +335,23 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     if via is None:
         raise NotAllowed(f"Lot {lot_id} goes through {setup['api_provider']}; belt can send to "
                          f"{', '.join(providers.BY_NAME)} so far.")  # fmt: skip
-    key = s.key or os.environ.get(via.KEY_ENV)
+    own = providers.own_hardware(setup["api_provider"])
+    endpoint = None
+    if own:
+        # The address comes from an endpoint a person registered, never from the lot.
+        endpoint = endpoints.pick(conn, setup["api_provider"], setup["route_model_id"])
+        if endpoint is None:
+            raise NotAllowed(
+                f"No server is registered for {setup['route_model_id']} on "
+                f"{setup['api_provider']}, or the last one has lapsed. A person registers one "
+                "with `python -m belt.endpoints add`; a rented pod's address is new each time "
+                "it starts.")  # fmt: skip
+        try:
+            key = s.key if s.key is not None else endpoints.key_of(endpoint)
+        except LookupError as error:
+            raise NotAllowed(str(error)) from error
+    else:
+        key = s.key or os.environ.get(via.KEY_ENV)
     waiting = conn.execute(
         "SELECT u.id, u.plan_id, pl.delivery, pl.hold_after FROM run u JOIN plan_lot pl "
         "ON pl.plan_id = u.plan_id AND pl.lot_id = u.lot_id WHERE u.lot_id = %s "
@@ -341,17 +385,25 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     if type(limit) is not int or limit <= 0:
         raise NotAllowed(f"Lot {lot_id} sets no max_tokens, so the cost of a request has no "
                          "bound. Imported lots cannot be re-sent as they are.")  # fmt: skip
-    price = _price(conn, setup, mode)
+    price = via.FREE if own else _price(conn, setup, mode)
     if price is None:
         raise NotAllowed(f"belt has no price for {setup['route_model_id']} on {via.NAME}, so it "
                          "cannot bound what a request costs. Record one first.")  # fmt: skip
-    if not key:
+    if not key and not own:
         raise NotAllowed(f"{via.KEY_ENV} is not set where belt runs.")
+    seen = None
+    if own:
+        # Nothing else vouches for what a rented machine came up with.
+        try:
+            seen = endpoints.check_served(endpoint, setup, key)
+        except endpoints.NotServing as error:
+            raise NotAllowed(str(error)) from error
+        s.url = endpoint["url"] + via.PATH
     if not _lock(conn, lot_id):
         raise NotAllowed(f"Lot {lot_id} is already being run.")
     # Holding the lock means any other run of this lot marked as running is dead.
     conn.execute(
-        "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, "
+        "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, reserved_tokens = 0, "
         "ended_at = COALESCE(ended_at, now()), note = 'belt stopped while this was running' "
         "WHERE lot_id = %s AND state = 'running'",
         (lot_id,),
@@ -361,11 +413,16 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
         "VALUES (%s, %s, %s, %s, now(), 'running', %s) RETURNING id",
         (lot_id, plan_id, mode, s.account, key_tag(key)),
     ).fetchone()[0]
+    if endpoint:
+        conn.execute(
+            "UPDATE run SET endpoint_id = %s, legacy = jsonb_set(legacy, '{endpoint_seen}', "
+            "%s::jsonb) WHERE id = %s", (endpoint["id"], json.dumps(seen), run_id))  # fmt: skip
     conn.commit()
     _note_route(conn, run_id, setup, mode)
     return run_id, {"plan_id": plan_id, "setup": setup, "lot_params": lot_params,
                     "price": price, "key": key, "limit": limit, "delivery": delivery,
-                    "hold_after": hold_after, "mode": mode}  # fmt: skip
+                    "hold_after": hold_after, "mode": mode, "own": own,
+                    "hourly_usd": endpoint and endpoint["hourly_usd"]}  # fmt: skip
 
 
 def _note_route(conn: psycopg.Connection, run_id: int, setup: dict, mode: str) -> None:
@@ -395,7 +452,8 @@ def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) ->
     with ThreadPoolExecutor(delivery["concurrency"]) as pool:
         while flying or (pending and not stop):
             while pending and not stop and len(flying) < delivery["concurrency"]:
-                stop = _reserve(conn, run_id, plan_id, lot_id, pending[0].worst)
+                stop = _reserve(conn, run_id, plan_id, lot_id, pending[0].worst,
+                                pending[0].tokens)  # fmt: skip
                 if stop:
                     break
                 work = pending.pop(0)
@@ -449,7 +507,8 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
             worst = (providers.get(ctx["setup"]["api_provider"]).worst_cost(
                 price, body, ctx["limit"], ctx["setup"]["route_model_id"])
                 if price else Decimal(0))  # fmt: skip
-            todo[request_id] = _Work(request_id, body, seed, [lot_item_id], worst)
+            todo[request_id] = _Work(request_id, body, seed, [lot_item_id], worst,
+                                     ctx["limit"] if ctx.get("own") else 0)  # fmt: skip
     conn.commit()
 
     if ctx["mode"] == "batch":
@@ -481,9 +540,21 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
         note = batch_note or STOPPED.get(stop, f"The plan is {stop.removeprefix('plan_')}.")
     conn.execute(
         "UPDATE run SET state = %s, status = %s, ended_at = now(), cost_usd = %s, "
-        "reserved_usd = 0, note = %s WHERE id = %s",
+        "reserved_usd = 0, reserved_tokens = 0, note = %s WHERE id = %s",
         (stop or "finished", "completed" if complete else "incomplete", float(cost), note, run_id),
     )
+    advisory = None
+    if ctx.get("own") and ctx.get("hourly_usd") is not None:
+        # What the hardware cost for as long as this run took, at the rate on record.
+        # Advice, kept apart from money spent: nothing was charged per request.
+        advisory = conn.execute(
+            "UPDATE run SET legacy = jsonb_set(legacy, '{advisory}', jsonb_build_object("
+            "'hourly_usd', %s::numeric, 'seconds', round(extract(epoch FROM ended_at - started_at)), "
+            "'usd', round(%s::numeric * extract(epoch FROM ended_at - started_at)::numeric / 3600, 4), "
+            "'note', 'the hardware''s hourly rate for the time this run took; not a charge')) "
+            "WHERE id = %s RETURNING legacy->'advisory'",
+            (ctx["hourly_usd"], ctx["hourly_usd"], run_id),
+        ).fetchone()[0]
     conn.commit()
     sealed = complete and checkpoints.seal_if_complete(conn, lot_id, run_id)
     summary = {"run_id": run_id, "lot_id": lot_id, "plan_id": plan_id,
@@ -491,7 +562,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
                "items": len(project_wide), "ok": counts.get("ok", 0),
                "error": counts.get("error", 0), "cached": counts.get("cached", 0),
                "not_sent": left, "requests_sent": sent, "cost_usd": str(cost), "note": note,
-               "sealed": sealed}  # fmt: skip
+               "sealed": sealed, **({"advisory": advisory} if advisory else {})}  # fmt: skip
     slug = conn.execute(
         'SELECT o.slug FROM lot l JOIN "order" o ON o.id = l.order_id WHERE l.id = %s', (lot_id,)
     ).fetchone()[0]
@@ -499,7 +570,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
     if stop == "paused_failures":
         # The lot stops and a person is asked. The rest of the plan carries on.
         checkpoints.stop_and_ask(conn, bot, plan_id, lot_id, "failures", note, facts)
-    elif stop in ("stopped_allocation", "stopped_ceiling"):
+    elif stop in ("stopped_allocation", "stopped_ceiling", "stopped_limit"):
         _tell(conn, bot, summary, facts)
     if sealed and ctx["hold_after"]:
         held = (f"Lot {slug} sealed with all {len(project_wide):,} items answered. "
@@ -545,7 +616,7 @@ def sweep_dead(conn: psycopg.Connection) -> int:
             continue
         try:
             closed += conn.execute(
-                "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, "
+                "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, reserved_tokens = 0, "
                 "ended_at = COALESCE(ended_at, now()), "
                 "note = 'belt stopped while this was running' WHERE id = %s AND state = 'running'",
                 (run_id,),
