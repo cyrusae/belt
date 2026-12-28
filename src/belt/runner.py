@@ -32,7 +32,7 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import checkpoints, db, outbox, prices, routes, telemetry
+from belt import checkpoints, db, outbox, prices, providers, routes, telemetry
 from belt.approvals import NotAllowed, deliver_owed, start_refusal
 from belt.bot import Bot
 from belt.outside import OutsideError, fetch_json
@@ -44,7 +44,6 @@ BACKOFF_S = 2.0
 BACKOFF_MAX_S = 30.0
 MAX_ANSWER_BYTES = 5_000_000
 LOCK_SPACE = 7001  # advisory-lock namespace: one live run per lot
-NOT_NOW = (429, 503)
 
 
 @dataclass
@@ -57,7 +56,7 @@ class Settings:
     batch_poll_s: float = 60.0  # how often a submitted batch is asked about
     batch_window: str = "24h"  # how long the provider may take
     batch_http_s: float = 120.0  # for one call about a batch
-    url: str = openrouter.URL
+    url: str | None = None  # default: the provider's own address
     key: str | None = None  # default: the environment
     account: str | None = None
 
@@ -87,13 +86,14 @@ def _clean(value, secret: str):
 def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, key: str,
           delivery: dict, mode: str = "sync") -> None:  # fmt: skip
     """Runs in a worker thread. Touches no database; fills in `work.tries`."""
-    payload = openrouter.build(setup, work.body, lot_params, work.seed, mode)
+    via = providers.get(setup["api_provider"])
+    payload = via.build(setup, work.body, lot_params, work.seed, mode)
     for attempt in range(1, delivery["retries"] + 2):
         started = datetime.now(UTC)
         retry_after = None
         try:
-            body = fetch_json("POST", s.url, deadline_s=delivery["timeout_s"], body=payload,
-                              headers={"Authorization": f"Bearer {key}"},
+            body = fetch_json("POST", s.url or via.URL, deadline_s=delivery["timeout_s"],
+                              body=payload, headers=via.headers(key, setup),
                               max_bytes=MAX_ANSWER_BYTES)  # fmt: skip
         except OutsideError as error:
             # A clean refusal costs nothing. So does a connection that was never made.
@@ -104,10 +104,10 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
                       "cost_usd": None if free else work.worst,
                       "cost_source": None if free else "assumed worst case: answer unusable",
                       "raw": None}  # fmt: skip
-            again = error.status in NOT_NOW or not error.reached
+            again = error.status in via.NOT_NOW or not error.reached
             retry_after = getattr(error, "retry_after", None)
         else:
-            answer = openrouter.read(body, setup, price, mode)
+            answer = via.read(body, setup, price, mode)
             answer["raw"] = body
             refused = answer.pop("refused", None)
             if refused is not None:
@@ -116,7 +116,7 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
                 answer.update(cost_usd=work.worst, cost_source="assumed worst case: no usage")
             elif answer["cost_usd"] > work.worst:
                 answer["flags"].append("cost_above_worst_case")
-            again = refused in NOT_NOW
+            again = refused in via.NOT_NOW
         answer.update(attempt=attempt, started_at=started, ended_at=datetime.now(UTC))
         work.tries.append(_clean(answer, key))
         if not again or attempt > delivery["retries"]:
@@ -169,7 +169,8 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     return None
 
 
-def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "sync") -> bool:
+def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "sync",
+            provider: str = openrouter.NAME) -> bool:  # fmt: skip
     """Store every try, release the money set aside, and say whether the request is answered."""
     response_id = None
     for t in work.tries:
@@ -189,7 +190,7 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
              t.get("served_by"), t.get("served_model"), t.get("service_tier"), t["started_at"],
              t["ended_at"], t["attempt"], json.dumps(extra, ensure_ascii=False)),
         ).fetchone()[0]  # fmt: skip
-        telemetry.tried("openrouter", mode, t["status"], t["cost_usd"])
+        telemetry.tried(provider, mode, t["status"], t["cost_usd"])
     ok = bool(work.tries) and work.tries[-1]["status"] == "ok"
     for lot_item_id in work.lot_item_ids:
         conn.execute(
@@ -277,8 +278,9 @@ def _lock(conn: psycopg.Connection, lot_id: int) -> bool:
 def _price(conn: psycopg.Connection, setup: dict, mode: str) -> dict | None:
     """The price that bounds a request. OpenRouter lists batch prices under `<model>:batch`,
     and they are not always the lower ones, so a batch is bounded by the higher of the two."""
-    price = prices.lookup(conn, "openrouter", setup["route_model_id"], setup["inference_provider"])
-    if price is None or mode != "batch":
+    price = prices.lookup(conn, setup["api_provider"], setup["route_model_id"],
+                          setup["inference_provider"])  # fmt: skip
+    if price is None or mode != "batch" or setup["api_provider"] != openrouter.NAME:
         return price
     other = prices.lookup(conn, "openrouter", setup["route_model_id"] + ":batch",
                           setup["inference_provider"])  # fmt: skip
@@ -291,7 +293,8 @@ def _price(conn: psycopg.Connection, setup: dict, mode: str) -> dict | None:
 def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dict]:
     row = conn.execute(
         "SELECT l.params, s.id, s.route_model_id, s.api_provider, s.inference_provider, "
-        's.precision, s.reasoning, s.sampling FROM lot l JOIN "order" o ON o.id = l.order_id '
+        's.precision, s.reasoning, s.sampling, s.backend FROM lot l '
+        'JOIN "order" o ON o.id = l.order_id '
         "JOIN setup s ON s.id = o.setup_id WHERE l.id = %s",
         (lot_id,),
     ).fetchone()
@@ -299,8 +302,12 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
         raise NotAllowed(f"There is no lot {lot_id}.")
     lot_params = row[0]
     setup = dict(zip(("id", "route_model_id", "api_provider", "inference_provider", "precision",
-                      "reasoning", "sampling"), row[1:], strict=True))  # fmt: skip
-    key = s.key or os.environ.get(openrouter.KEY_ENV)
+                      "reasoning", "sampling", "backend"), row[1:], strict=True))  # fmt: skip
+    via = providers.get(setup["api_provider"])
+    if via is None:
+        raise NotAllowed(f"Lot {lot_id} goes through {setup['api_provider']}; belt can send to "
+                         f"{', '.join(providers.BY_NAME)} so far.")  # fmt: skip
+    key = s.key or os.environ.get(via.KEY_ENV)
     waiting = conn.execute(
         "SELECT u.id, u.plan_id, pl.delivery, pl.hold_after FROM run u JOIN plan_lot pl "
         "ON pl.plan_id = u.plan_id AND pl.lot_id = u.lot_id WHERE u.lot_id = %s "
@@ -311,7 +318,7 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
         # A batch is at the provider. Collecting it sends nothing new, so it goes ahead
         # whatever has happened to the plan since.
         if not key:
-            raise NotAllowed(f"{openrouter.KEY_ENV} is not set where belt runs.")
+            raise NotAllowed(f"{via.KEY_ENV} is not set where belt runs.")
         if not _lock(conn, lot_id):
             raise NotAllowed(f"Lot {lot_id} is already being run.")
         price = _price(conn, setup, "batch")
@@ -327,19 +334,19 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     refusal = start_refusal(conn, plan_id, lot_id, status, lot_state, pause_note)
     if refusal:
         raise NotAllowed(refusal)
-    if setup["api_provider"] != "openrouter":
-        raise NotAllowed(f"Lot {lot_id} goes through {setup['api_provider']}; only openrouter "
-                         "can be sent so far.")  # fmt: skip
+    if mode not in via.MODES:
+        raise NotAllowed(f"Lot {lot_id} is planned as {mode}; belt can send to {via.NAME} as "
+                         f"{' or '.join(via.MODES)} so far.")  # fmt: skip
     limit = lot_params.get("max_tokens")
     if type(limit) is not int or limit <= 0:
         raise NotAllowed(f"Lot {lot_id} sets no max_tokens, so the cost of a request has no "
                          "bound. Imported lots cannot be re-sent as they are.")  # fmt: skip
     price = _price(conn, setup, mode)
     if price is None:
-        raise NotAllowed(f"belt has no price for {setup['route_model_id']} on openrouter, so it "
+        raise NotAllowed(f"belt has no price for {setup['route_model_id']} on {via.NAME}, so it "
                          "cannot bound what a request costs. Record one first.")  # fmt: skip
     if not key:
-        raise NotAllowed(f"{openrouter.KEY_ENV} is not set where belt runs.")
+        raise NotAllowed(f"{via.KEY_ENV} is not set where belt runs.")
     if not _lock(conn, lot_id):
         raise NotAllowed(f"Lot {lot_id} is already being run.")
     # Holding the lock means any other run of this lot marked as running is dead.
@@ -364,7 +371,8 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
 def _note_route(conn: psycopg.Connection, run_id: int, setup: dict, mode: str) -> None:
     """Keep what OpenRouter's listing says about this route as the run starts: above all
     the precision, which no response reports. Never holds a run up."""
-    if os.environ.get("BELT_ROUTE_CHECK", "on") == "off":
+    if os.environ.get("BELT_ROUTE_CHECK", "on") == "off" \
+            or setup["api_provider"] != openrouter.NAME:  # fmt: skip
         return
     try:
         route = routes.seen(setup["route_model_id"], setup["inference_provider"], mode)
@@ -407,7 +415,7 @@ def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) ->
                         "error": f"belt failed reading the answer: {type(crash).__name__}",
                         "cost_usd": work.worst, "started_at": now, "ended_at": now,
                         "cost_source": "assumed worst case: answer unusable"})  # fmt: skip
-                if _record(conn, run_id, work, ctx["mode"]):
+                if _record(conn, run_id, work, ctx["mode"], ctx["setup"]["api_provider"]):
                     failures_in_a_row = 0
                 else:
                     failures_in_a_row += 1
@@ -438,7 +446,9 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
         elif request_id in todo:
             todo[request_id].lot_item_ids.append(lot_item_id)
         else:
-            worst = openrouter.worst_cost(price, body, ctx["limit"]) if price else Decimal(0)
+            worst = (providers.get(ctx["setup"]["api_provider"]).worst_cost(
+                price, body, ctx["limit"], ctx["setup"]["route_model_id"])
+                if price else Decimal(0))  # fmt: skip
             todo[request_id] = _Work(request_id, body, seed, [lot_item_id], worst)
     conn.commit()
 

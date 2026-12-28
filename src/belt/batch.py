@@ -61,7 +61,7 @@ def carry_out(conn, run_id: int, lot_id: int, s, ctx: dict, todo: dict[int, _Wor
     """Returns (why it stopped or None, requests submitted, a note), or a string saying
     why the batch is still out."""
     headers = {"Authorization": f"Bearer {ctx['key']}"}
-    base = _base(s.url)
+    base = _base(s.url or openrouter.URL)
     parts = _parts(conn, run_id)
     stop, note = None, None
     if not ctx.get("resume"):

@@ -22,7 +22,7 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import estimate, outbox
+from belt import estimate, outbox, providers
 from belt.bot import Bot, BotError
 
 HASH_PREFIX = 12  # characters of the hash that travel in a button (rtfc's contract)
@@ -173,6 +173,10 @@ def create_plan(
             raise NotAllowed(f"Lot {x['lot_id']}: mode must be sync, flex or batch.")
         x["delivery"] = resolve_delivery(x.get("delivery"), x["lot_id"])
         x["estimate"] = estimate.estimate_lot(conn, x["lot_id"], mode=x["mode"])
+        via = providers.get(x["estimate"]["route"]["api_provider"])
+        if via is not None and x["mode"] not in via.MODES:
+            raise NotAllowed(f"Lot {x['lot_id']}: belt can send to {via.NAME} as "
+                             f"{' or '.join(via.MODES)} so far, not as {x['mode']}.")  # fmt: skip
         if x.get("allocation_usd") is None:
             if not x["estimate"]["priced"]:
                 route = x["estimate"]["route"]

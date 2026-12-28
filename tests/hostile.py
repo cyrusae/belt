@@ -125,6 +125,12 @@ def error_429(sock, good):
 
 
 @refusal
+def error_529(sock, good):
+    sock.sendall(http(b'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+                      "529 Overloaded"))  # fmt: skip
+
+
+@refusal
 def error_401(sock, good):
     sock.sendall(http(b'{"detail":"Not the caller."}', "401 Unauthorized"))
 
@@ -610,6 +616,7 @@ class Hostile:
         self.pick = (lambda path, n: pick) if isinstance(pick, str) else pick
         self.good = good
         self.requests: list[tuple[str, str, bytes]] = []  # method, path, body
+        self.headers: list[dict] = []  # of each request, names and values in lower case
         self._seen: dict[str, int] = {}
         self._lock = threading.Lock()
         self._sock = socket.create_server(("127.0.0.1", port))
@@ -655,6 +662,7 @@ class Hostile:
                 n = self._seen.get(path, 0)
                 self._seen[path] = n + 1
                 self.requests.append((method, path, body))
+                self.headers.append(headers)
             conn.settimeout(None)
             SCENARIOS[self.pick(path, n)](conn, self.good(path))
         except (OSError, ValueError):

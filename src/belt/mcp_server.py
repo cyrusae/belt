@@ -176,6 +176,9 @@ async def submit_lot(project: str, protocol: str, order: str, setup: dict, items
 
     setup: {"api_provider": "openrouter", "model": "<id as OpenRouter spells it>",
     "inference_provider": "<pin, optional>", "sampling": {"temperature": 0}, "reasoning": ...}.
+    Or, for Anthropic directly: {"api_provider": "anthropic", "model": "claude-haiku-5-5",
+    "reasoning": {"effort": "low"}}; no pin, no seed, text only, sync only. Current models
+    reject temperature, top_p and top_k, so leave "sampling" out unless the model takes them.
     items: [{"item_key": "...", "messages": [{"role": "user", "content": "..."}],
     "sample_index": 0}]. To ask the same thing again on purpose, use another sample_index.
     params: must set max_tokens. The same content submitted again is the same lot."""
