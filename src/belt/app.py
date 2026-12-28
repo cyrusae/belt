@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import api, approvals, db, runner, telemetry
+from belt import api, approvals, db, outbox, runner, telemetry
 
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_000_000
@@ -40,12 +40,25 @@ def expire_once() -> int:
         return approvals.expire_due(conn, api.get_bot())
 
 
+def deliver_once() -> dict | None:
+    """Send whatever belt still owes the approval channel. Returns what was done, or
+    None when nothing was owed."""
+    with telemetry.quiet(), db.connect() as conn:
+        if not outbox.waiting(conn):
+            return None
+    with db.connect() as conn:
+        return approvals.deliver_owed(conn, api.get_bot())
+
+
 async def _expiry_loop() -> None:
     while True:
         try:
             closed = await asyncio.to_thread(expire_once)
             if closed:
                 log.info("expired %s unanswered approval request(s)", closed)
+            done = await asyncio.to_thread(deliver_once)
+            if done and done.get("failed"):
+                log.warning("still owed to the approval channel: %s", done["failed"])
         except Exception:  # keep the loop alive; the next pass tries again
             log.exception("expiry check failed")
         await asyncio.sleep(EXPIRY_CHECK_S)
@@ -54,9 +67,12 @@ async def _expiry_loop() -> None:
 def pick_up_batches() -> int:
     """Start collecting any batch that is at the provider with nobody waiting on it, for
     instance after belt was restarted. A lot already being collected refuses a second run."""
-    if not os.environ.get("OPENROUTER_API_KEY"):
-        return 0
     with telemetry.quiet(), db.connect() as conn:
+        closed = runner.sweep_dead(conn)  # runs belt was stopped in the middle of
+        if closed:
+            log.info("closed %s run(s) that were interrupted", closed)
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            return 0
         lots = runner.waiting_lots(conn)
     for lot_id in lots:
         api._runs.submit(_collect_quietly, lot_id)
@@ -65,7 +81,7 @@ def pick_up_batches() -> int:
 
 def _collect_quietly(lot_id: int) -> None:
     try:
-        runner.run_lot(lot_id, api._optional_bot())
+        runner.run_lot(lot_id, api.bot_or_none())
     except approvals.NotAllowed:
         pass  # already being collected
     except Exception:

@@ -79,16 +79,20 @@ def _standing(_: CallbackOptions) -> Iterator[Observation]:
         from belt import db
 
         with quiet(), db.connect() as conn:
+            from belt import outbox
+
             pending, paused, out = conn.execute(
                 "SELECT (SELECT count(*) FROM approval_request WHERE status = 'pending'), "
                 "(SELECT count(*) FROM plan_lot pl JOIN plan p ON p.id = pl.plan_id "
                 " WHERE pl.state = 'paused' AND p.status IN ('approved', 'paused')), "
                 "(SELECT count(*) FROM run WHERE state = 'submitted')"
             ).fetchone()
+            owed = outbox.waiting(conn)
         yield Observation(1, {"what": "database_reachable"})
         yield Observation(pending, {"what": "approvals_pending"})
         yield Observation(paused, {"what": "lots_paused"})
         yield Observation(out, {"what": "batches_out"})
+        yield Observation(owed, {"what": "undelivered"})
     except Exception:  # noqa: BLE001 (a metric callback must not raise)
         yield Observation(0, {"what": "database_reachable"})
 
@@ -116,6 +120,11 @@ for _name, _what, _text in (
     ("belt.approvals.pending", "approvals_pending", "Questions waiting for a person"),
     ("belt.lots.paused", "lots_paused", "Lots belt paused that nobody has answered about"),
     ("belt.batches.out", "batches_out", "Runs with a batch still at the provider"),
+    (
+        "belt.undelivered",
+        "undelivered",
+        "Notices, card updates and questions the approval bot has not yet been given",
+    ),
 ):
     meter.create_observable_gauge(_name, callbacks=[_one(_what)], description=_text)
 
