@@ -51,6 +51,12 @@ def status(conn) -> list[str]:
     owed = outbox.waiting(conn)
     if owed:
         lines.append(f"{owed} message(s) for the approval channel not yet delivered.")
+    refused = conn.execute(
+        "SELECT count(*) FROM owed_notice WHERE refused_at > now() - interval '7 days'"
+    ).fetchone()[0]
+    if refused:
+        lines.append(f"{refused} notice(s) in the last week were refused by the bot and never "
+                     "posted (see owed_notice.last_error).")  # fmt: skip
     return lines
 
 

@@ -19,6 +19,7 @@ the agent that made it, and the plan stays a draft.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime, timedelta
 
 import psycopg
@@ -26,6 +27,14 @@ import psycopg
 from belt.bot import Bot, BotError
 
 LATE = timedelta(minutes=2)
+log = logging.getLogger(__name__)
+
+
+def _said_no(error: BotError) -> bool:
+    """The bot answered and refused this one message, as opposed to being down, busy or
+    not recognising belt at all. Only such a refusal is final for the message."""
+    return error.status is not None and 400 <= error.status < 500 and error.status not in (
+        401, 403, 408, 429)  # fmt: skip
 
 
 def owe_status(conn: psycopg.Connection, request_id: str, status: str, tone: str,
@@ -51,7 +60,7 @@ def waiting(conn: psycopg.Connection) -> int:
     """How many things are owed and not delivered."""
     return conn.execute(
         "SELECT (SELECT count(*) FROM approval_request WHERE card_owed IS NOT NULL) "
-        "+ (SELECT count(*) FROM owed_notice WHERE delivered_at IS NULL) "
+        "+ (SELECT count(*) FROM owed_notice WHERE delivered_at IS NULL AND refused_at IS NULL) "
         "+ (SELECT count(*) FROM approval_request WHERE kind = 'pause' AND status = 'pending' "
         "   AND message_id IS NULL)"
     ).fetchone()[0]
@@ -61,7 +70,7 @@ def deliver(conn: psycopg.Connection, bot: Bot, now: datetime | None = None) -> 
     """Send footers and notices that are owed. Stops at the first failure: if the bot is
     down, the rest would only wait out the same timeout. Returns counts."""
     now = now or datetime.now(UTC)
-    done = {"statuses": 0, "notices": 0, "failed": None}
+    done = {"statuses": 0, "notices": 0, "refused": 0, "failed": None}
     cards = conn.execute(
         "SELECT id, content_hash, channel_id, message_id, card_owed FROM approval_request "
         "WHERE card_owed IS NOT NULL AND message_id IS NOT NULL ORDER BY requested_at"
@@ -71,8 +80,13 @@ def deliver(conn: psycopg.Connection, bot: Bot, now: datetime | None = None) -> 
             bot.put_status(message_id, {"channel_id": channel_id, "request_id": request_id,
                                         "content_hash": digest, **owed})  # fmt: skip
         except BotError as error:
-            done["failed"] = str(error)[:200]
-            return done
+            if not _said_no(error):
+                done["failed"] = str(error)[:200]
+                return done
+            # The bot answered and refused (the card is gone, say). Asking again will not
+            # change that, and the database already holds the truth. Let it go.
+            log.warning("card for %s could not be updated, and will not be: %s", request_id, error)
+            done["refused"] += 1
         # Clear it only if nothing newer was recorded while this one was being sent.
         conn.execute(
             "UPDATE approval_request SET card_owed = NULL WHERE id = %s AND card_owed = %s",
@@ -81,7 +95,8 @@ def deliver(conn: psycopg.Connection, bot: Bot, now: datetime | None = None) -> 
         conn.commit()
         done["statuses"] += 1
     notices = conn.execute(
-        "SELECT id, body, happened_at FROM owed_notice WHERE delivered_at IS NULL ORDER BY id"
+        "SELECT id, body, happened_at FROM owed_notice WHERE delivered_at IS NULL "
+        "AND refused_at IS NULL ORDER BY id"
     ).fetchall()
     for notice_id, body, happened_at in notices:
         if now - happened_at > LATE:
@@ -92,11 +107,17 @@ def deliver(conn: psycopg.Connection, bot: Bot, now: datetime | None = None) -> 
         try:
             bot.post_notice(body)
         except BotError as error:
+            refused = _said_no(error)
             conn.execute(
-                "UPDATE owed_notice SET attempts = attempts + 1, last_error = %s WHERE id = %s",
-                (str(error)[:300], notice_id),
+                "UPDATE owed_notice SET attempts = attempts + 1, last_error = %s, "
+                "refused_at = CASE WHEN %s THEN now() END WHERE id = %s",
+                (str(error)[:300], refused, notice_id),
             )
             conn.commit()
+            if refused:  # set aside with its reason; the ones behind it still go
+                log.warning("notice %s was refused by the bot and set aside: %s", notice_id, error)
+                done["refused"] += 1
+                continue
             done["failed"] = str(error)[:200]
             return done
         conn.execute("UPDATE owed_notice SET delivered_at = now(), attempts = attempts + 1 "

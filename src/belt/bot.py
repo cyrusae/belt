@@ -80,8 +80,20 @@ class HttpBot:
                         raise BotError(f"approval bot {error}", error.status) from error
         raise AssertionError("unreachable")
 
+    def _post_card(self, path: str, card: dict) -> dict:
+        """Post a card. If it was to be a reply and the bot does not know the card it
+        replies to (that card is in another channel, or is gone), post it on its own:
+        a card in the wrong place under nothing beats no card."""
+        try:
+            return self._call("POST", path, card, retry=True)
+        except BotError as error:
+            if error.status != 404 or "reply_to" not in card or "reply_to" not in str(error):
+                raise
+        return self._call("POST", path, {k: v for k, v in card.items() if k != "reply_to"},
+                          retry=True)  # fmt: skip
+
     def post_ask(self, ask: dict) -> dict:
-        return _ids(self._call("POST", "/v1/asks", ask, retry=True),
+        return _ids(self._post_card("/v1/asks", ask),
                     ("channel_id", "message_id"), ("thread_id",))  # fmt: skip
 
     def preview_ask(self, ask: dict) -> dict:
@@ -93,7 +105,7 @@ class HttpBot:
         return answer
 
     def post_notice(self, notice: dict) -> dict:
-        return _ids(self._call("POST", "/v1/notices", notice, retry=True),
+        return _ids(self._post_card("/v1/notices", notice),
                     ("channel_id", "message_id"), ("thread_id",))  # fmt: skip
 
     def put_status(self, message_id: str, update: dict) -> None:
