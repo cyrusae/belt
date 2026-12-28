@@ -17,22 +17,33 @@ import psycopg
 from belt import db
 from belt.outside import OutsideError, fetch_json
 from belt.providers import openrouter
+from belt.runner import key_tag
 
 KEY_URL = "https://openrouter.ai/api/v1/key"
 
 
-def recorded(conn: psycopg.Connection) -> dict:
-    """belt's own sending through OpenRouter, by how each cost is known."""
+def recorded(conn: psycopg.Connection, key: str) -> dict:
+    """belt's own sending through OpenRouter on this key, by how each cost is known. Runs
+    sent on another key, or before belt recorded which key, are counted apart."""
+    tag = key_tag(key)
     rows = conn.execute(
         "SELECT COALESCE(x.cost_source, '(none)'), count(*), COALESCE(sum(x.cost_usd::numeric), 0) "
         "FROM response x JOIN run u ON u.id = x.run_id JOIN request q ON q.id = x.request_id "
         "JOIN setup s ON s.id = q.setup_id WHERE u.plan_id IS NOT NULL "
-        "AND s.api_provider = 'openrouter' GROUP BY 1 ORDER BY 3 DESC"
+        "AND s.api_provider = 'openrouter' AND u.key_tag = %s GROUP BY 1 ORDER BY 3 DESC",
+        (tag,),
     ).fetchall()
+    elsewhere = conn.execute(
+        "SELECT count(DISTINCT u.id), COALESCE(sum(x.cost_usd::numeric), 0) FROM run u "
+        "LEFT JOIN response x ON x.run_id = u.id WHERE u.plan_id IS NOT NULL "
+        "AND u.key_tag IS DISTINCT FROM %s",
+        (tag,),
+    ).fetchone()
     by = {source: {"tries": n, "usd": Decimal(usd)} for source, n, usd in rows}
     total = sum((v["usd"] for v in by.values()), Decimal(0))
     assumed = sum((v["usd"] for k, v in by.items() if k.startswith("assumed")), Decimal(0))
-    return {"by_source": by, "total": total, "assumed": assumed}
+    return {"by_source": by, "total": total, "assumed": assumed,
+            "other_runs": elsewhere[0], "other_usd": Decimal(elsewhere[1])}  # fmt: skip
 
 
 def compare(conn: psycopg.Connection, key: str, url: str = KEY_URL, transport=None) -> dict:
@@ -45,7 +56,7 @@ def compare(conn: psycopg.Connection, key: str, url: str = KEY_URL, transport=No
     usage = data.get("usage") if isinstance(data, dict) else None
     if isinstance(usage, bool) or not isinstance(usage, (int, float)) or usage < 0:
         raise RuntimeError("OpenRouter's key report has no usable usage figure.")
-    mine, billed = recorded(conn), Decimal(str(usage))
+    mine, billed = recorded(conn, key), Decimal(str(usage))
     low, high = mine["total"] - mine["assumed"], mine["total"]
     limit = data.get("limit")
     return {
@@ -57,7 +68,8 @@ def compare(conn: psycopg.Connection, key: str, url: str = KEY_URL, transport=No
         "agrees": low - Decimal("0.000001") <= billed <= high + Decimal("0.000001"),
         "key_limit_usd": None if limit is None else Decimal(str(limit)),
         "by_source": mine["by_source"],
-    }
+        "other_runs": mine["other_runs"], "other_usd": mine["other_usd"],
+    }  # fmt: skip
 
 
 def main() -> int:
@@ -73,6 +85,9 @@ def main() -> int:
         print(f"  of which assumed, not reported   ${result['of_which_assumed_usd']:.6f}")
     for source, v in result["by_source"].items():
         print(f"  {v['tries']:>7,} tries  ${v['usd']:.6f}  {source}")
+    if result["other_runs"]:
+        print(f"Not counted: {result['other_runs']} run(s) sent on another key, or before belt "
+              f"recorded which key (${result['other_usd']:.6f}).")  # fmt: skip
     if result["key_limit_usd"] is not None:
         print(f"The key's limit is ${result['key_limit_usd']:.2f}.")
     print("They agree." if result["agrees"] else
