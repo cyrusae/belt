@@ -12,8 +12,8 @@ import re
 
 import psycopg
 
+from belt import providers
 from belt.approvals import NotAllowed
-from belt.providers import openrouter
 
 HASH_SCHEME = "belt-v1"
 SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
@@ -79,33 +79,41 @@ def draft_protocol(conn: psycopg.Connection, project: str, slug: str, spec: dict
 
 
 def _setup(conn: psycopg.Connection, setup: dict) -> tuple[int, str]:
-    if setup.get("api_provider") != "openrouter":
-        raise NotAllowed("Only api_provider 'openrouter' can be sent so far.")
+    provider = providers.get(setup.get("api_provider"))
+    if provider is None:
+        raise NotAllowed(f"api_provider must be one of {', '.join(providers.BY_NAME)}; those "
+                         "are the ones belt can send to so far.")  # fmt: skip
     model = setup.get("model")
     if not isinstance(model, str) or not 0 < len(model) <= 200:
         raise NotAllowed("A setup needs 'model': the model's id as the route spells it.")
     sampling = setup.get("sampling") or {}
-    if not isinstance(sampling, dict) or any(k in sampling for k in openrouter.NOT_SENDABLE):
-        raise NotAllowed(f"'sampling' may not set any of {', '.join(openrouter.NOT_SENDABLE)}.")
+    if not isinstance(sampling, dict):
+        raise NotAllowed("'sampling' is an object.")
+    try:
+        added = provider.check_setup({**setup, "sampling": sampling})
+    except ValueError as error:
+        raise NotAllowed(str(error)) from error
     # Same fields, same order of meaning, as the importer's setups, so the same setup
     # imported and submitted is one row.
     spec = {
-        "route_model_id": model, "api_provider": "openrouter",
+        "route_model_id": model, "api_provider": provider.NAME,
         "inference_provider": setup.get("inference_provider"),
         "reasoning": setup.get("reasoning"), "sampling": sampling,
     }  # fmt: skip
     if setup.get("precision"):
         spec["precision"] = setup["precision"]
+    if added.get("backend"):
+        spec["backend"] = added["backend"]  # for Anthropic, the API version it is sent on
     digest = _sha(spec)
     _storable(json.dumps(spec, ensure_ascii=False), "The setup")
     row = conn.execute(
         "INSERT INTO setup (content_hash, route_model_id, api_provider, inference_provider, "
-        "precision, reasoning, sampling) VALUES (%s, %s, 'openrouter', %s, %s, %s, %s) "
+        "precision, reasoning, sampling, backend) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
         "ON CONFLICT (content_hash) DO UPDATE SET content_hash = EXCLUDED.content_hash "
         "RETURNING id",
-        (digest, model, spec["inference_provider"], setup.get("precision"),
+        (digest, model, provider.NAME, spec["inference_provider"], setup.get("precision"),
          None if spec["reasoning"] is None else json.dumps(spec["reasoning"]),
-         json.dumps(sampling)),
+         json.dumps(sampling), added.get("backend")),
     ).fetchone()  # fmt: skip
     return row[0], digest
 
@@ -133,9 +141,10 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
     `params` are lot-level settings that are not part of the subject, such as max_tokens.
     """
     params = dict(params or {})
-    bad = [k for k in params if k in openrouter.NOT_SENDABLE]
+    provider = providers.get((setup or {}).get("api_provider") if isinstance(setup, dict) else None)
+    bad = [k for k in params if provider is not None and k in provider.NOT_SENDABLE]
     if bad:
-        raise NotAllowed(f"'params' may not set {', '.join(bad)}.")
+        raise NotAllowed(f"'params' may not set {', '.join(bad)} for {provider.NAME}.")
     limit = params.get("max_tokens")
     if type(limit) is not int or not 0 < limit <= 200_000:
         raise NotAllowed("'params' must set max_tokens (a whole number up to 200,000): it is "
@@ -174,6 +183,12 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
                 raise NotAllowed(f"{where} repeats item_key {key!r} with sample_index {sample}.")
             seen.add((key, sample))
             body = {"messages": _messages(item, where)}
+            if seed is not None and not provider.SEED:
+                raise NotAllowed(f"{where} sets a seed, and {provider.NAME} takes none. Leave it "
+                                 "out; use sample_index to ask the same thing again.")  # fmt: skip
+            why_not = provider.unsendable(body)
+            if why_not:
+                raise NotAllowed(f"{where} cannot be sent to {provider.NAME}: {why_not}.")
             # sample_index is part of what a request is: asking the same thing a second
             # time on purpose is a second request, not a cache hit.
             digest = _sha({"setup": setup_hash, "params": params, "body": body,

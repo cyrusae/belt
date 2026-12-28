@@ -16,7 +16,7 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import prices
+from belt import prices, providers
 from belt.providers import openrouter
 
 # What the cheaper ways of sending usually cost, as a share of the full price. Assumed, not
@@ -71,7 +71,7 @@ def estimate_lot(conn: psycopg.Connection, lot_id: int, as_if_new: bool = False,
     input_tokens = worst_output = 0
     for body, params in to_send:
         params = params or {}
-        input_tokens += openrouter.input_tokens_at_most(body)
+        input_tokens += (providers.get(api_provider) or openrouter).input_tokens_at_most(body)
         worst_output += int(limit_default or params.get("max_tokens")
                             or params.get("max_completion_tokens") or DEFAULT_MAX_TOKENS)  # fmt: skip
     seen = conn.execute(

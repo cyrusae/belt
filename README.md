@@ -19,6 +19,7 @@ What exists:
 - **Seals, dependencies and holds** (`src/belt/checkpoints.py`). A lot seals when every item has an answer; a lot that depends on another waits for its seal; a lot marked "hold after" stops the plan for a look when it seals. A plan is marked completed once every lot is sealed or halted and nothing is still out at a provider; a completed plan covers no further sending, and its card and a notice say what it spent.
 - **Pausing and asking.** When a lot's requests keep failing, belt pauses that lot and asks a person: resume, keep paused, or halt.
 - **Grants** (`src/belt/grants.py`). A person can approve, in advance, a small amount of scratch work by one client for a limited time. Plans that fit start without a card of their own and are announced; the grant's card keeps a Revoke button.
+- **Anthropic sending** (`src/belt/providers/anthropic.py`), one ordinary request at a time through the Messages API. Anthropic reports tokens and not money, so belt works the cost out from the tokens and the price on record (`python -m belt.prices set anthropic <model> --prompt … --completion …`, in dollars per million tokens) and says so on each response. belt never lets another model answer in place of the one asked for. The API version is part of the setup: a setup that sets temperature, top_p or top_k is sent on version 2023-06-01, which still takes them on the models that accept them; any other is sent on 2026-10-21, which rejects them on every model. Not built for Anthropic yet: batches, images, and a bill check. Tried only against a stand-in so far.
 - **Flex sending.** A plan can send a lot on OpenRouter's cheaper tier. belt flags any answer not served on it and never changes tier by itself.
 - **Batch sending** (`src/belt/batch.py`) through OpenRouter's Batch API. All the money is set aside before the batch is submitted, the batch id is stored at once, and the provider's one cost for the batch is shared across the answers by token count. A batch already submitted cannot be recalled: pausing or cancelling stops nothing at the provider. If belt restarts while a batch is out, it picks the batch up again within five minutes.
 - **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
@@ -31,7 +32,7 @@ What exists:
 
 Not built yet:
 
-- Providers other than OpenRouter.
+- Providers other than OpenRouter and Anthropic.
 - Recovery clauses and amendments.
 - Telemetry.
 - A production deployment. The dev copy runs on the cluster (`belt-dev`); production's database exists (cyrusae/infra `apps/belt`) and belt has not moved to it.
@@ -153,6 +154,7 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 | `BELT_PANEL_ACCESS_EMAILS` | Optional: only these addresses, comma-separated |
 | `BELT_PANEL_TRUST_DIRECT` | `on` lets in a request that did not come through Cloudflare at all (the home network or the tailnet) with no sign-in. Default off |
 | `OPENROUTER_API_KEY` | The runner's key. Give it a low credit limit on OpenRouter's side |
+| `ANTHROPIC_API_KEY` | The runner's key for lots sent to Anthropic directly. Give its workspace a spend limit |
 
 Agents authenticate with their own tokens, made with `uv run python -m belt.clients add <name> [--write] [--project <slug>]`. A token without `--write` can only read.
 

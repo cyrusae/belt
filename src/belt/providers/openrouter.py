@@ -13,12 +13,32 @@ import math
 import re
 from decimal import Decimal
 
+NAME = "openrouter"
 URL = "https://openrouter.ai/api/v1/chat/completions"
 KEY_ENV = "OPENROUTER_API_KEY"
+MODES = ("sync", "flex", "batch")
+NOT_NOW = (429, 503)  # worth another try: neither was carried out
+SEED = True
 # Keys a lot may not set: belt reads one whole answer per request and runs no tools.
 NOT_SENDABLE = ("stream", "n", "tools", "tool_choice", "functions", "model", "messages",
                 "provider", "usage", "service_tier")  # fmt: skip
 MAX_TOKENS_SANE = 10_000_000
+
+
+def headers(key: str, setup: dict) -> dict:
+    return {"Authorization": f"Bearer {key}"}
+
+
+def check_setup(setup: dict) -> dict:
+    """Refuse a setup that cannot be sent as written; returns what to add to it."""
+    if any(k in (setup.get("sampling") or {}) for k in NOT_SENDABLE):
+        raise ValueError(f"'sampling' may not set any of {', '.join(NOT_SENDABLE)}.")
+    return {}
+
+
+def unsendable(request_body: dict) -> str | None:
+    """Why this request cannot be sent as it is, or None. OpenRouter takes what belt stores."""
+    return None
 
 
 def max_tokens(lot_params: dict, default: int) -> int:
@@ -194,7 +214,7 @@ def input_tokens_at_most(request_body: dict) -> int:
     return -(-size // 2) + 8 * len(messages) + 8
 
 
-def worst_cost(price: dict, request_body: dict, limit: int) -> Decimal:
+def worst_cost(price: dict, request_body: dict, limit: int, model: str = "") -> Decimal:
     """The most one request can cost: the input bound plus the whole output limit."""
     return (input_tokens_at_most(request_body) * price["prompt_usd"]
             + limit * price["completion_usd"])  # fmt: skip
