@@ -46,7 +46,9 @@ def check(conn, plan_id, by_model):  # noqa: F811
 
 def test_a_route_that_is_served_passes(conn, world):  # noqa: F811
     report = check(conn, plan_of(conn), {MODEL: [{"provider_name": "Pinned", "tag": "pinned"}]})
+    seen = report.pop("seen")
     assert report == {"checked": 1, "unchecked": None, "blocking": [], "warnings": []}
+    assert next(iter(seen.values()))["precision"] == []  # this listing does not state it
 
 
 def test_a_provider_that_no_longer_serves_the_model_blocks_with_what_does(conn, world):  # noqa: F811
@@ -110,3 +112,58 @@ def test_the_card_says_when_routes_were_checked_or_could_not_be(conn, world):  #
         conn, world, other, route_check=lambda c, p: check(c, p, {MODEL: "error_500_html"})
     )
     assert "Routes not checked" in flat(world.asks[-1]["sections"][0])
+
+
+# ---- precision ------------------------------------------------------------------------------
+
+DEEP = [{"provider_name": "DeepInfra", "tag": "deepinfra/fp8", "quantization": "fp8"},
+        {"provider_name": "DeepInfra", "tag": "deepinfra/fp8/flex", "quantization": "fp8"},
+        {"provider_name": "Other", "tag": "other", "quantization": "unknown"}]  # fmt: skip
+
+
+def precise(conn, precision=None, pin="deepinfra", mode="sync"):  # noqa: F811
+    setup = {"api_provider": "openrouter", "model": MODEL, "inference_provider": pin,
+             **({"precision": precision} if precision else {})}  # fmt: skip
+    lot_id = lot_of(conn, 1, order=f"p-{precision}-{pin}-{mode}".lower(), setup=setup)
+    plan_id = approvals.create_plan(
+        conn, "trial", [{"lot_id": lot_id, "allocation_usd": 1, "mode": mode}], 5, note="x"
+    )
+    return plan_id, lot_id
+
+
+def test_the_listed_precision_is_recorded_and_shown(conn, world):  # noqa: F811
+    plan_id, lot_id = precise(conn)
+    report = check(conn, plan_id, {MODEL: DEEP})
+    assert report["seen"][lot_id]["precision"] == ["fp8"] and not report["blocking"]
+    assert report["seen"][lot_id]["endpoints"] == ["deepinfra/fp8"]  # not the flex one
+    approvals.request_approval(conn, world, plan_id, route_check=lambda c, p: report)
+    assert "Precision fp8" in flat(world.asks[-1]["sections"][0])
+    stored = conn.execute("SELECT route_seen FROM plan_lot WHERE lot_id = %s", (lot_id,)).fetchone()
+    assert stored[0]["precision"] == ["fp8"]
+
+
+def test_a_listing_that_does_not_state_precision_says_so(conn, world):  # noqa: F811
+    plan_id, lot_id = precise(conn, pin="other")
+    report = check(conn, plan_id, {MODEL: DEEP})
+    assert report["seen"][lot_id] | {"at": 0} == {
+        "precision": [], "some_not_stated": True, "endpoints": ["other"], "at": 0}  # fmt: skip
+    approvals.request_approval(conn, world, plan_id, route_check=lambda c, p: report)
+    assert "Precision not stated by the listing" in flat(world.asks[-1]["sections"][0])
+
+
+def test_a_declared_precision_must_be_the_one_served(conn, world):  # noqa: F811
+    agrees, _ = precise(conn, "fp8")
+    assert check(conn, agrees, {MODEL: DEEP})["blocking"] == []
+    differs, _ = precise(conn, "fp16")
+    blocked = check(conn, differs, {MODEL: DEEP})["blocking"]
+    assert "precision fp16" in blocked[0] and "serving it at fp8" in blocked[0]
+    # Where the listing is silent there is nothing to contradict the setup.
+    silent, _ = precise(conn, "fp16", pin="other")
+    assert check(conn, silent, {MODEL: DEEP})["blocking"] == []
+
+
+def test_two_precisions_at_one_provider_with_none_declared_is_a_warning(conn, world):  # noqa: F811
+    two = [*DEEP[:1], {"provider_name": "DeepInfra", "tag": "deepinfra/fp4", "quantization": "fp4"}]
+    plan_id, _ = precise(conn)
+    warned = check(conn, plan_id, {MODEL: two})
+    assert not warned["blocking"] and "more than one precision (fp4, fp8)" in warned["warnings"][0]

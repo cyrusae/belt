@@ -20,6 +20,8 @@ What exists:
 - **Flex sending.** A plan can send a lot on OpenRouter's cheaper tier. belt flags any answer not served on it and never changes tier by itself.
 - **Batch sending** (`src/belt/batch.py`) through OpenRouter's Batch API. All the money is set aside before the batch is submitted, the batch id is stored at once, and the provider's one cost for the batch is shared across the answers by token count. A batch already submitted cannot be recalled: pausing or cancelling stops nothing at the provider. If belt restarts while a batch is out, it picks the batch up again within five minutes.
 - **A bill check:** `uv run --env-file .env python -m belt.bill` compares what the runner recorded with what OpenRouter says the key has used.
+- **Stopping without the approval bot.** Starting needs a person's tap; stopping never needs the bot. A cancel takes effect at once, and what belt owes the channel (a notice, a card's new footer, a pause question) is kept and delivered when the bot can be reached. `python -m belt.stop` lets the owner see what could send, cancel a plan, or pause everything, with no agent.
+- **A check of each route before asking** (`src/belt/routes.py`): OpenRouter's listing says whether the pinned provider serves the model, and at what precision where it states one. That precision is recorded on the plan and on each run, since no response reports it.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
 - **MCP tools** (`src/belt/mcp_server.py`): the same routes as tools, one per route, for agent clients that speak MCP. Start it as a command with `BELT_URL` and the agent's own `BELT_TOKEN`: `uv run python -m belt.mcp_server`.
@@ -50,7 +52,7 @@ The design lives in Notion under Homelab, "belt: design notes".
 | `POST /plans` | Record a plan as a draft |
 | `POST /plans/{id}/request-approval` | Post the plan's card, after checking with OpenRouter's listing that each lot's route is served. With `?grant_id=`, start under a grant if the plan fits it. `?expires_in_minutes=` changes the 24-hour wait |
 | `POST /grants`, `GET /grants/{id}` | Ask for a grant; see what is left of it |
-| `POST /plans/{id}/cancel` | Stop a plan; always announced |
+| `POST /plans/{id}/cancel` | Stop a plan. Takes effect at once, needs no bot, and says what is still outstanding; the notice follows |
 | `GET /plans/{id}`, `GET /approvals` | Where things stand |
 | `GET /lots/{id}/may-start` | Whether a run may send now, and why not |
 | `POST /lots/{id}/run`, `GET /runs/{id}` | Start a run; follow it |
