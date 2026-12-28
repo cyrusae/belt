@@ -59,13 +59,26 @@ RUNS_ENDED = meter.create_counter(
 )
 
 
+@contextmanager
+def quiet() -> Iterator[None]:
+    """No spans for what happens inside. For belt's own once-a-minute housekeeping
+    queries, which would otherwise each start a trace of one SELECT."""
+    try:
+        from opentelemetry.instrumentation.utils import suppress_instrumentation
+    except ImportError:  # no instrumentation installed, so nothing to quiet
+        yield
+        return
+    with suppress_instrumentation():
+        yield
+
+
 def _standing(_: CallbackOptions) -> Iterator[Observation]:
     """Things a person may be needed for, read from the database each export. Also says
     whether the database answered, which is what the liveness alert reads."""
     try:
         from belt import db
 
-        with db.connect() as conn:
+        with quiet(), db.connect() as conn:
             pending, paused, out = conn.execute(
                 "SELECT (SELECT count(*) FROM approval_request WHERE status = 'pending'), "
                 "(SELECT count(*) FROM plan_lot pl JOIN plan p ON p.id = pl.plan_id "

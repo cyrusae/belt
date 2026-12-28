@@ -29,7 +29,14 @@ EXPIRY_CHECK_S = 60.0
 
 def expire_once() -> int:
     """Close requests nobody answered in time. Returns how many."""
-    with db.connect() as conn:
+    with telemetry.quiet(), db.connect() as conn:
+        due = conn.execute(
+            "SELECT 1 FROM approval_request WHERE status = 'pending' AND expires_at <= now() "
+            "LIMIT 1"
+        ).fetchone()
+    if not due:
+        return 0
+    with db.connect() as conn:  # traced: closing a request and editing its card is real work
         return approvals.expire_due(conn, api.get_bot())
 
 
@@ -49,7 +56,7 @@ def pick_up_batches() -> int:
     instance after belt was restarted. A lot already being collected refuses a second run."""
     if not os.environ.get("OPENROUTER_API_KEY"):
         return 0
-    with db.connect() as conn:
+    with telemetry.quiet(), db.connect() as conn:
         lots = runner.waiting_lots(conn)
     for lot_id in lots:
         api._runs.submit(_collect_quietly, lot_id)
