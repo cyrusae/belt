@@ -15,11 +15,22 @@ from decimal import Decimal
 from typing import Annotated, Literal
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import approvals, checkpoints, clients, db, estimate, grants, reading, runner, submit
+from belt import (
+    approvals,
+    checkpoints,
+    clients,
+    db,
+    estimate,
+    grants,
+    reading,
+    routes,
+    runner,
+    submit,
+)
 from belt.bot import Bot, BotError, HttpBot
 
 router = APIRouter()
@@ -151,14 +162,26 @@ def get_plan(plan_id: int, conn: Conn, client: Reader) -> dict:
     }  # fmt: skip
 
 
+def get_route_check():
+    """Checking who serves a model needs the internet; BELT_ROUTE_CHECK=off skips it."""
+    return None if os.environ.get("BELT_ROUTE_CHECK", "on") == "off" else routes.check_plan
+
+
 @router.post("/plans/{plan_id}/request-approval", status_code=202)
 def request_approval(plan_id: int, conn: Conn, client: Writer,
                      bot: Annotated[Bot, Depends(get_bot)],
-                     grant_id: int | None = None) -> dict:  # fmt: skip
+                     route_check: Annotated[object, Depends(get_route_check)],
+                     grant_id: int | None = None,
+                     expires_in_minutes: Annotated[int | None, Query(ge=1, le=7 * 24 * 60)] = None,
+                     ) -> dict:  # fmt: skip
     """Post the plan's card. The answer comes later, from a person; poll GET /plans/{id}.
 
     With `grant_id`, the plan starts at once if it fits that grant's terms, and is
-    announced. If it does not fit, this refuses and says which term; ask without it."""
+    announced. If it does not fit, this refuses and says which term; ask without it.
+
+    The card waits 24 hours for an answer unless `expires_in_minutes` says otherwise.
+    Before posting, belt checks that each lot's route is served; one that is not is
+    refused here, with what is served instead."""
     _scope(client, _plan_project(conn, plan_id))
     if grant_id is not None:
         try:
@@ -168,7 +191,10 @@ def request_approval(plan_id: int, conn: Conn, client: Writer,
         return {"request_id": request_id, "status": "approved",
                 "note": f"Started under grant {grant_id}, as a person allowed in advance."}  # fmt: skip
     try:
-        request_id = approvals.request_approval(conn, bot, plan_id)
+        expires_in = (timedelta(minutes=expires_in_minutes) if expires_in_minutes
+                      else approvals.DEFAULT_EXPIRY)  # fmt: skip
+        request_id = approvals.request_approval(conn, bot, plan_id, expires_in=expires_in,
+                                                route_check=route_check)  # fmt: skip
     except approvals.NotAllowed as refusal:
         raise HTTPException(409, str(refusal)) from refusal
     except BotError as error:
