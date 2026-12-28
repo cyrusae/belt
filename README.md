@@ -134,6 +134,14 @@ uv run python -m belt.importers.harness ../2026-hf-hackathon/grounding-gap \
 
 The importer reads a repo that used the old harness (`runs/<batch>/<timestamp>/`) and maps it to orders, lots, runs, requests and responses. It can be run again safely: runs already imported are skipped. Whatever it cannot place is counted in the `import_gap` table.
 
+A second importer, `belt.importers.gender_character`, reads the gender project's character study: folders of JSONL results, one row per completion, from vLLM on rented GPUs and from OpenRouter.
+
+```sh
+uv run python -m belt.importers.gender_character <the study's results folder> --project gender
+```
+
+Each results folder becomes a protocol; each file, cell and setup becomes an order with one lot; each row becomes a response, failed tries included. A setup is the model as it was reached, so thinking on and off, and different sampling settings, are different setups. Summary files beside the results are pointed to as artifacts and not loaded. It can also be run again safely.
+
 Tests that touch the database need that Postgres and are skipped without it.
 
 ### Approvals and settings

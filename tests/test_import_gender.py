@@ -48,6 +48,11 @@ def write(path, rows):
 def study(root):
     write(root / "main_v1" / "writer_qwen3-14b_off.jsonl",
           [vllm(n, s) for n in ("day", "night") for s in (0, 1)])  # fmt: skip
+    # Two arms that share a prompt word for word: drawn separately, so two requests.
+    write(root / "main_v1" / "writer_qwen3-14b_offthinkset.jsonl", [
+        vllm("day", 0, modifier=f"writer|{lang}:english", arm=f"{lang}:english",
+             answer=f"A {lang} day.", sampling={"temperature": 0.6, "max_tokens": 32768})
+        for lang in ("de", "es")])  # fmt: skip
     write(root / "main_v1" / "writer_qwen3-14b_on.jsonl", [
         vllm("day", 0, True), vllm("night", 0, True, answer="", finish_reason="length",
                                    raw="<think>\nNight is", think="Night is", think_closed=False)])  # fmt: skip
@@ -81,14 +86,20 @@ def test_the_study_comes_in_whole_and_can_be_read_back(conn, tmp_path):  # noqa:
     root = tmp_path / "results"
     study(root)
     report = gc.Importer(conn, root).run()
-    assert (report.files, report.rows, report.errors, report.artifacts) == (5, 14, 3, 1)
-    assert count(conn, "SELECT count(*) FROM response") == 14  # every row, failures included
+    assert (report.files, report.rows, report.errors, report.artifacts) == (6, 16, 3, 1)
+    assert count(conn, "SELECT count(*) FROM response") == 16  # every row, failures included
+    shared = conn.execute(
+        "SELECT count(DISTINCT q.id), count(DISTINCT q.body) FROM request q JOIN response r "
+        "ON r.request_id = q.id WHERE r.response_text LIKE 'A %% day.'").fetchone()  # fmt: skip
+    assert shared == (2, 1)
+    assert "request_answered_more_than_once" not in report.gaps
 
     setups = conn.execute(
         "SELECT route_model_id, api_provider, inference_provider, precision, backend, "
         "reasoning, sampling FROM setup").fetchall()  # fmt: skip
     setups.sort(key=lambda s: (s[0], json.dumps(s[5])))
     assert [s[:6] for s in setups] == [
+        ("Qwen/Qwen3-14B", "runpod_vllm", None, "bf16", "vllm 0.31.0", {"thinking": False}),
         ("Qwen/Qwen3-14B", "runpod_vllm", None, "bf16", "vllm 0.31.0", {"thinking": False}),
         ("Qwen/Qwen3-14B", "runpod_vllm", None, "bf16", "vllm 0.31.0", {"thinking": True}),
         ("openai/gpt-6-luna", "openrouter", "openai", None, None, {"effort": "medium"}),
@@ -132,16 +143,16 @@ def test_the_study_comes_in_whole_and_can_be_read_back(conn, tmp_path):  # noqa:
 
     gaps = dict(conn.execute("SELECT kind, n FROM import_gap").fetchall())
     assert gaps["empty_result_file"] == 1 and "weights_revision_not_recorded" in gaps
-    assert count(conn, "SELECT count(*) FROM source_file") == 5
+    assert count(conn, "SELECT count(*) FROM source_file") == 6
     assert count(conn, "SELECT uri FROM artifact_location").endswith("_off_summary.csv")
 
     # Importing again adds nothing, and the snapshot reads it like any other project.
     again = gc.Importer(conn, root).run()
-    assert (again.files, again.skipped_files, again.rows) == (0, 5, 0)
-    assert count(conn, "SELECT count(*) FROM response") == 14
+    assert (again.files, again.skipped_files, again.rows) == (0, 6, 0)
+    assert count(conn, "SELECT count(*) FROM response") == 16
     snapshot.take(conn, "gender", tmp_path / "snap")
     import sqlite3
 
     with sqlite3.connect(tmp_path / "snap" / "gender.sqlite") as lite:
         got = lite.execute("SELECT count(*), sum(response_id IS NOT NULL) FROM answers").fetchone()
-    assert got == (13, 11)  # two never answered: one cut off, one refused with a 429
+    assert got == (15, 13)  # two never answered: one cut off, one refused with a 429

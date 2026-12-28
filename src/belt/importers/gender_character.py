@@ -6,7 +6,7 @@ The study's results are JSONL files, one row per completion, in folders: the mai
     results folder                        -> protocol, labelled imported
     file x frame|arm x name condition x setup  -> order, with one lot
     noun (x prompt, where a noun has several)  -> lot item; `sample` is its sample number
-    setup + prompt + sample + seed + limit     -> request (content identity)
+    setup + cell + noun + prompt + sample + seed + limit -> request (one draw the study made)
     each row                              -> response: ok, or error with what came back
     each file x lot                       -> run
     each file                             -> source_file, with its hash; each response
@@ -295,8 +295,13 @@ class Importer:
                     g["batches"].add(row["openrouter_batch_id"])
                 sample, seed = _int(row.get("sample")) or 0, row.get("seed")
                 seed = seed if type(seed) is int else None
+                # The cell and the noun are part of what a request is here. Two arms can
+                # share a prompt word for word (the English arm of each language does), and
+                # so can two nouns (when both translate to one foreign word). The study drew
+                # for each separately: those are separate requests, not one asked twice.
                 request_hash = _sha({"setup": g["setup_hash"], "prompt": prompt, "sample": sample,
-                                     "seed": seed, "params": params})  # fmt: skip
+                                     "seed": seed, "params": params,
+                                     "cell": [modifier, name_condition, noun]})  # fmt: skip
                 r = read(row)
                 copy.write_row((line, g["n"], _txt(noun), _txt(prompt), sample, seed, request_hash,
                                 r["status"], r["answer"], r["think"], r["finish"], r["error"],
