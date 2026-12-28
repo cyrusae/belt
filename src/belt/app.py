@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import api, approvals, db, outbox, runner, telemetry
+from belt import api, approvals, db, outbox, panel, runner, telemetry
 
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_000_000
@@ -113,6 +113,7 @@ async def lifespan(_: FastAPI):
 telemetry.setup_logging()
 app = FastAPI(title="belt", version=version("belt"), lifespan=lifespan)
 app.include_router(api.router)
+app.include_router(panel.router)
 
 
 class BodyLimit:
