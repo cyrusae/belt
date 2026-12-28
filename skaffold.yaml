@@ -18,7 +18,7 @@ build:
         buildCommand: ./scripts/build-image.sh
         dependencies:
           # Rebuild when anything the Dockerfile copies changes
-          # (.dockerignore keeps reference/, k8s/ and tests/ out).
+          # (.dockerignore keeps k8s/ and tests/ out).
           dockerfile:
             path: Dockerfile
 manifests:
