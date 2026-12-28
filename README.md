@@ -149,6 +149,7 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 | `BELT_PANEL_ACCESS_TEAM` | The Cloudflare Access team name. Set: every request to the page must carry a sign-in Access issued. Unset (the dev copy): no sign-in check |
 | `BELT_PANEL_ACCESS_AUD` | The Access application's audience tag. With a team set and this missing, the page refuses everyone |
 | `BELT_PANEL_ACCESS_EMAILS` | Optional: only these addresses, comma-separated |
+| `BELT_PANEL_TRUST_DIRECT` | `on` lets in a request that did not come through Cloudflare at all (the home network or the tailnet) with no sign-in. Default off |
 | `OPENROUTER_API_KEY` | The runner's key. Give it a low credit limit on OpenRouter's side |
 
 Agents authenticate with their own tokens, made with `uv run python -m belt.clients add <name> [--write] [--project <slug>]`. A token without `--write` can only read.
