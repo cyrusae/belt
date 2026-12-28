@@ -73,7 +73,7 @@ A plan may set, per lot, how it is sent. What it leaves out gets the default, an
 
 ## Development
 
-belt's dev copy runs on the homelab cluster in the `belt-dev` namespace, next to the dev copy of the approval bot (`rtfc-dev`). It has its own small database and knows itself to the bot as the caller `belt-dev`.
+belt's dev copy runs on the homelab cluster in the `belt-dev` namespace, using the one approval bot (`rtfc`, which keeps the dev copy's cards in their own channel). It has its own small database and knows itself to the bot as the caller `belt-dev`.
 
 Once, on the machine you deploy from:
 
