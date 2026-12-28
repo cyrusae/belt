@@ -45,7 +45,7 @@ GROUNDING_GAP_KINDS = [
 
 
 def harness_request_hash(batch: dict, req: dict) -> str:
-    """The harness cache key (reference/harness/src/harness/cache.py), reproduced."""
+    """The harness cache key (cyrusae/harness, src/harness/cache.py), reproduced."""
     payload = {
         "model": batch.get("model"),
         "provider": batch.get("provider", "openrouter"),
