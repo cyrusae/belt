@@ -31,7 +31,7 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import checkpoints, db, outbox, prices, telemetry
+from belt import checkpoints, db, outbox, prices, routes, telemetry
 from belt.approvals import NotAllowed, deliver_owed, start_refusal
 from belt.bot import Bot
 from belt.outside import OutsideError, fetch_json
@@ -342,9 +342,25 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
         (lot_id, plan_id, mode, s.account),
     ).fetchone()[0]
     conn.commit()
+    _note_route(conn, run_id, setup, mode)
     return run_id, {"plan_id": plan_id, "setup": setup, "lot_params": lot_params,
                     "price": price, "key": key, "limit": limit, "delivery": delivery,
                     "hold_after": hold_after, "mode": mode}  # fmt: skip
+
+
+def _note_route(conn: psycopg.Connection, run_id: int, setup: dict, mode: str) -> None:
+    """Keep what OpenRouter's listing says about this route as the run starts: above all
+    the precision, which no response reports. Never holds a run up."""
+    if os.environ.get("BELT_ROUTE_CHECK", "on") == "off":
+        return
+    try:
+        route = routes.seen(setup["route_model_id"], setup["inference_provider"], mode)
+    except Exception:  # noqa: BLE001 (a record worth having, not worth failing a run for)
+        return
+    if route:
+        conn.execute("UPDATE run SET legacy = jsonb_set(legacy, '{route_seen}', %s::jsonb) "
+                     "WHERE id = %s", (json.dumps(route), run_id))  # fmt: skip
+        conn.commit()
 
 
 def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) -> tuple:

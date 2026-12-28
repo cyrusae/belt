@@ -64,12 +64,13 @@ def lot(conn: psycopg.Connection, lot_id: int) -> dict:
     out["setup"] = dict(zip(("model", "api_provider", "inference_provider", "precision",
                              "reasoning", "sampling"), row[13:], strict=True))  # fmt: skip
     runs = conn.execute(
-        "SELECT id, plan_id, mode, state, status, started_at, ended_at, cost_usd, note FROM run "
+        "SELECT id, plan_id, mode, state, status, started_at, ended_at, cost_usd, note, "
+        "legacy->'route_seen' FROM run "
         "WHERE lot_id = %s ORDER BY id",
         (lot_id,),
     ).fetchall()
     run_keys = ("run_id", "plan_id", "mode", "state", "status", "started_at", "ended_at",
-                "cost_usd", "note")  # fmt: skip
+                "cost_usd", "note", "route_seen")  # fmt: skip
     out["runs"] = [dict(zip(run_keys, r, strict=True)) for r in runs]
     return out
 
