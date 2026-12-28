@@ -73,18 +73,20 @@ def request_grant(conn: psycopg.Connection, bot: Bot, project: str, protocol: st
     if label != "scratch" or registered_at is None:
         raise NotAllowed(f"Grants are for registered scratch protocols; {protocol} is {label}. "
                          "Pilot and main work is approved plan by plan.")  # fmt: skip
-    expires_at = now + lasts
+    minutes = int(lasts.total_seconds() // 60)
+    span = (f"{minutes} minutes" if minutes < 120 else
+            f"{minutes // 60} hours" if minutes < 48 * 60 else f"{minutes // 1440} days")  # fmt: skip
     terms = {"project": project, "protocol": protocol, "client": client,
              "ceiling_usd": f"{ceiling:.4f}", "per_lot_usd": f"{per_lot:.4f}",
              "per_lot_requests": per_lot_requests, "funding_source": funding_source,
-             "expires_at": expires_at.isoformat(), "note": note}  # fmt: skip
+             "lasts_minutes": minutes, "note": note}  # fmt: skip
     digest = hashlib.sha256(json.dumps(terms, sort_keys=True).encode()).hexdigest()
     grant_id = conn.execute(
         "INSERT INTO spend_grant (project_id, protocol_id, client, ceiling_usd, per_lot_usd, "
-        "per_lot_requests, funding_source, expires_at, content_hash, requester, note) "
+        "per_lot_requests, funding_source, lasts, content_hash, requester, note) "
         "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
         (project_id, protocol_id, client, ceiling, per_lot, per_lot_requests, funding_source,
-         expires_at, digest, json.dumps(requester or {}), note),
+         lasts, digest, json.dumps(requester or {}), note),
     ).fetchone()[0]  # fmt: skip
     request_id = f"g{grant_id}-{uuid.uuid4().hex[:12]}"
     each = _money(per_lot)
@@ -95,7 +97,7 @@ def request_grant(conn: psycopg.Connection, bot: Bot, project: str, protocol: st
         _fact(each, "Each lot at most", "money",
               f"and {per_lot_requests:,} requests" if per_lot_requests else "no request limit"),
         _fact(funding_source, "Funding", "id"),
-        _fact(f"{expires_at:%Y-%m-%d %H:%M} UTC", "Good until"),
+        _fact(span, "Good for", note="counted from when you approve"),
         _fact(digest[:HASH_PREFIX], "Hash", "id"),
     ]  # fmt: skip
     ask = {
@@ -178,7 +180,7 @@ def start_under(conn: psycopg.Connection, bot: Bot, plan_id: int, grant_id: int,
         refuse(f"the plan is {plan_status}, not a draft.")
     if status != "approved":
         refuse(f"the grant is {status}.")
-    if expires_at <= now:
+    if expires_at is None or expires_at <= now:
         refuse(f"the grant ran out at {expires_at:%Y-%m-%d %H:%M} UTC.")
     if client != for_client:
         refuse(f"the grant is for {for_client}, and this is {client}.")
@@ -253,9 +255,10 @@ def handle_tap(conn: psycopg.Connection, tap: dict, status: str, grant_id: int,
                numbers: dict, now: datetime) -> tuple[str, dict]:  # fmt: skip
     """A tap on a grant's card: approve, deny, or (once approved) revoke."""
     action = tap["action"]
-    grant_status, expires_at = conn.execute(
-        "SELECT status, expires_at FROM spend_grant WHERE id = %s FOR UPDATE", (grant_id,)
+    grant_status, lasts = conn.execute(
+        "SELECT status, lasts FROM spend_grant WHERE id = %s FOR UPDATE", (grant_id,)
     ).fetchone()
+    expires_at = now + lasts  # the clock starts at the tap
 
     def decide(request_status: str, new_grant: str) -> None:
         conn.execute(
@@ -274,11 +277,9 @@ def handle_tap(conn: psycopg.Connection, tap: dict, status: str, grant_id: int,
         if action == "deny":
             decide("denied", "denied")
             return "applied", _outcome("denied", "bad", None, [])
-        if expires_at <= now:
-            decide("expired", "expired")
-            return "applied", _outcome("expired", "neutral",
-                                       "The grant's own time ran out before it was approved.", [])  # fmt: skip
         decide("approved", "approved")
+        conn.execute("UPDATE spend_grant SET expires_at = %s WHERE id = %s",
+                     (expires_at, grant_id))  # fmt: skip
         return "applied", _outcome(
             "granted", "good",
             f"Up to ${Decimal(numbers['ceiling_usd']):,.2f} until {expires_at:%Y-%m-%d %H:%M} UTC.",
@@ -317,7 +318,8 @@ def show(conn: psycopg.Connection, grant_id: int) -> dict:
     used = held(conn, grant_id)
     out.update(ceiling_usd=str(row[3]), per_lot_usd=str(row[4]), held_usd=str(used),
                left_usd=str(row[3] - used),
-               usable=row[8] == "approved" and row[7] > datetime.now(UTC),
+               usable=row[8] == "approved" and row[7] is not None
+               and row[7] > datetime.now(UTC),
                plans=[r[0] for r in conn.execute(
                    "SELECT id FROM plan WHERE grant_id = %s ORDER BY id", (grant_id,))])  # fmt: skip
     return out

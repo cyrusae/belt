@@ -47,7 +47,16 @@ def test_a_granted_plan_starts_without_a_card_and_is_announced(conn, world):  # 
     with pytest.raises(approvals.NotAllowed, match="the grant is pending"):
         grants.start_under(conn, world, plan_id, grant_id, "agent")  # asked is not granted
 
-    assert answer(conn, world)["status"] == "granted"
+    facts = {f["label"]: f for f in card["sections"][0]["facts"]}
+    assert facts["Good for"]["value"] == "60 minutes" and "approve" in facts["Good for"]["note"]
+    assert grants.show(conn, grant_id)["expires_at"] is None  # no clock until the tap
+    # Approved long after it was asked for: the hour starts now, not then.
+    late = datetime.now(UTC) + timedelta(hours=20)
+    granted = approvals.handle_tap(
+        conn, {**tap(card["request_id"], card["content_hash"]), "tapped_at": late}, now=late)  # fmt: skip
+    assert granted["status"] == "granted"
+    conn.execute("UPDATE spend_grant SET expires_at = now() + interval '1 hour'")  # back to today
+    conn.commit()
     asks = len(world.asks)
     grants.start_under(conn, world, plan_id, grant_id, "agent")
     assert len(world.asks) == asks  # no new question
