@@ -56,6 +56,17 @@ def _money(value) -> str:
     return f"${up_to_cent(value):,.2f}"
 
 
+def _rider(value) -> str | None:
+    """ "or under" for a real amount below a cent, which is shown as $0.01. It says that
+    the cent is a ceiling on the figure, so ten of them need not add up to ten cents."""
+    return "or under" if 0 < Decimal(str(value)) < CENT else None
+
+
+def _budget(value) -> str:
+    """A budget in a sentence: "$0.01 or under" below a cent, else as `_money`."""
+    return _money(value) + (" or under" if _rider(value) else "")
+
+
 def _spent(value) -> str:
     """Money that actually went, or is actually left: rounded the ordinary way, except
     that a real amount under a cent says so and never reads as $0.00."""
@@ -259,12 +270,19 @@ def _fact(value, label: str | None = None, role: str = "plain", note: str | None
     return out
 
 
+def _money_fact(value, label: str | None = None, note: str | None = None) -> dict:
+    """A budget or estimate as a fact: rounded up to the cent, with "or under" when the
+    real figure is below a cent."""
+    rider = _rider(value)
+    return _fact(_money(value), label, "money", "; ".join(x for x in (rider, note) if x) or None)
+
+
 def _lot_row(x: dict, prefix: str = "", suffix: str = "") -> dict:
     """A lot as one row: its distinguishing name, then model, route, size and money."""
     route = x["api_provider"] + (f" > {x['inference_provider']}" if x["inference_provider"] else "")
     name = x["order"][len(prefix) : len(x["order"]) - len(suffix)] or x["order"]
     facts = [_fact(x["model"], role="id"), _fact(route, "via"),
-             _fact(f"{x['n_items']:,} items"), _fact(_money(x["allocation_usd"]), role="money")]  # fmt: skip
+             _fact(f"{x['n_items']:,} items"), _money_fact(x["allocation_usd"])]  # fmt: skip
     if x["mode"] != "sync":
         facts.append(_fact(x["mode"]))
     if x["hold_after"]:
@@ -280,7 +298,7 @@ def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> lis
     """What changed between two plans, as lines for a card."""
     lines = []
     if Decimal(old_ceiling) != Decimal(new_ceiling):
-        lines.append(f"ceiling {_money(old_ceiling)} -> {_money(new_ceiling)}")
+        lines.append(f"ceiling {_budget(old_ceiling)} -> {_budget(new_ceiling)}")
     before = {x["lot_id"]: x for x in old}
     after = {x["lot_id"]: x for x in new}
     old_by_order = {x["order_id"]: x for x in old if x["lot_id"] not in after}
@@ -295,8 +313,8 @@ def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> lis
                     lines.append(f"{x['order'][:40]}: {name} {was} -> {now}")
             if before[lot_id]["allocation_usd"] != x["allocation_usd"]:
                 lines.append(f"{x['order'][:40]}: allocation "
-                             f"{_money(before[lot_id]['allocation_usd'])} -> "
-                             f"{_money(x['allocation_usd'])}")  # fmt: skip
+                             f"{_budget(before[lot_id]['allocation_usd'])} -> "
+                             f"{_budget(x['allocation_usd'])}")  # fmt: skip
             continue
         prior = old_by_order.pop(x["order_id"], None)
         if prior is None:
@@ -310,8 +328,8 @@ def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> lis
             if prior["params"].get(key) != x["params"].get(key):
                 parts.append(f"{key} {prior['params'].get(key)} -> {x['params'].get(key)}")
         if prior["allocation_usd"] != x["allocation_usd"]:
-            parts.append(f"allocation {_money(prior['allocation_usd'])} -> "
-                         f"{_money(x['allocation_usd'])}")  # fmt: skip
+            parts.append(f"allocation {_budget(prior['allocation_usd'])} -> "
+                         f"{_budget(x['allocation_usd'])}")  # fmt: skip
         lines.append(f"changed: {x['order'][:40]}: {', '.join(parts) or 'different requests'}")
     lines += [f"removed: {x['order'][:50]}" for x in old_by_order.values()]
     unchanged = sum(1 for lot_id in after if lot_id in before)
@@ -355,7 +373,7 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
     head = [
         _fact(project, "Project", "id"),
         _fact(f"{len(lots)} in {len(orders)} orders", "Lots"),
-        _fact(_money(ceiling), "Ceiling", "money", f"allocations {_money(total)}"),
+        _money_fact(ceiling, "Ceiling", f"allocations {_budget(total)}"),
     ]
     estimates = [x["estimate"] or {} for x in lots]
     priced = [e for e in estimates if e.get("priced")]
@@ -363,10 +381,10 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         worst = sum(Decimal(e["worst_usd"]) for e in priced)
         expected = sum(Decimal(e.get("expected_usd") or e["typical_usd"]) for e in priced)
         unpriced = len(lots) - len(priced)
-        head.append(_fact(_money(worst), "Worst case", "money",
-                          f"belt's estimate; {unpriced} lots have no price on record"
-                          if unpriced else "belt's estimate, at full price"))  # fmt: skip
-        head.append(_fact(_money(expected), "Expected", "money"))
+        head.append(_money_fact(worst, "Worst case",
+                                f"belt's estimate; {unpriced} lots have no price on record"
+                                if unpriced else "belt's estimate, at full price"))  # fmt: skip
+        head.append(_money_fact(expected, "Expected"))
     else:
         head.append(_fact("none on record", "Prices",
                           note="allocations are the requester's figures"))  # fmt: skip
@@ -432,12 +450,12 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
             by_model.setdefault(x["model"], []).append(x["allocation_usd"])
         ranked = sorted(by_model.items(), key=lambda kv: (-sum(kv[1]), kv[0]))
         listing = [{"title": model[:80], "facts": [
-            _fact(f"{len(v)} lot{'s' if len(v) > 1 else ''}"), _fact(_money(sum(v)), role="money"),
+            _fact(f"{len(v)} lot{'s' if len(v) > 1 else ''}"), _money_fact(sum(v)),
         ]} for model, v in ranked[:CARD_MODEL_LINES]]  # fmt: skip
         if len(ranked) > CARD_MODEL_LINES:
             more = ranked[CARD_MODEL_LINES:]
             listing.append({"title": f"and {len(more)} more models", "facts": [
-                _fact(_money(sum(sum(v) for _, v in more)), role="money")]})  # fmt: skip
+                _money_fact(sum(sum(v) for _, v in more))]})  # fmt: skip
         lots_title = f"{len(lots)} lots across {len(by_model)} models (each listed in the thread)"
     else:
         listing = [_lot_row(x, prefix, suffix) for x in lots]
@@ -1008,7 +1026,7 @@ def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[b
     ).fetchone()[0]
     if spent + set_aside + Decimal(str(next_cost_usd)) > allocation:
         return False, (
-            f"Lot {lot_id} has spent {_spent(spent)} of its {_money(allocation)} allocation in "
+            f"Lot {lot_id} has spent {_spent(spent)} of its {_budget(allocation)} allocation in "
             f"plan {plan_id}; the next step would pass it. This needs a budget checkpoint: "
             "create a superseding plan with a larger allocation and request approval."
         )

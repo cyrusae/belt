@@ -32,6 +32,7 @@ from belt.approvals import (
     NotAllowed,
     _fact,
     _money,
+    _money_fact,
     _outcome,
     _post,
     _requester_lines,
@@ -91,13 +92,13 @@ def request_grant(conn: psycopg.Connection, bot: Bot, project: str, protocol: st
          lasts, digest, json.dumps(requester or {}), note),
     ).fetchone()[0]  # fmt: skip
     request_id = f"g{grant_id}-{uuid.uuid4().hex[:12]}"
-    each = _money(per_lot)
     facts = [
         _fact(project, "Project", "id"), _fact(protocol, "Protocol", "id", "scratch"),
         _fact(client, "For", "id", "the only token that may use it"),
-        _fact(_money(ceiling), "Ceiling", "money", "for everything under this grant"),
-        _fact(each, "Each lot at most", "money",
-              f"and {per_lot_requests:,} requests" if per_lot_requests else "no request limit"),
+        _money_fact(ceiling, "Ceiling", "for everything under this grant"),
+        _money_fact(per_lot, "Each lot at most",
+                    f"and {per_lot_requests:,} requests" if per_lot_requests
+                    else "no request limit"),
         _fact(funding_source, "Funding", "id"),
         _fact(span, "Good for", note="counted from when you approve"),
         _fact(digest[:HASH_PREFIX], "Hash", "id"),
@@ -221,7 +222,7 @@ def start_under(conn: psycopg.Connection, bot: Bot, plan_id: int, grant_id: int,
         "title": f"Plan {plan_id} started under grant {grant_id}"[:100],
         "status": "started under grant", "tone": "good", "requester": [],
         "sections": [{"provenance": "computed", "title": "Plan", "facts": [
-            _fact(f"{len(lots)}", "Lots"), _fact(_money(plan_ceiling), "Ceiling", "money"),
+            _fact(f"{len(lots)}", "Lots"), _money_fact(plan_ceiling, "Ceiling"),
             _fact(_spent(left), "Left in the grant", "money"),
             _fact(", ".join(x[0] for x in lots)[:80], "Named", "id"),
         ]}],
