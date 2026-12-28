@@ -1,0 +1,248 @@
+"""belt's tools for agents, over MCP. A thin wrapper: every tool is one of belt's HTTP
+routes, called with the agent's own belt token.
+
+    BELT_URL=http://localhost:8010 BELT_TOKEN=belt_... uv run python -m belt.mcp_server
+
+It speaks MCP over stdio, so an agent client starts it as a command. Each client runs its
+own copy with its own token, which keeps belt's per-client tokens and read-only tokens
+exactly as they are. There is no tool that approves anything, and there cannot be: the
+HTTP API has no such route.
+
+A refusal comes back as a tool error whose text says what was refused and what to do.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import Any
+
+import httpx2 as httpx
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+INSTRUCTIONS = """belt sends lots of requests to model APIs under a person's approval, and
+keeps everything that was asked and answered.
+
+Words: a project holds protocols; an order is one prompt template with one setup (model,
+provider, sampling); a lot is a frozen set of requests under an order; a plan is a set of
+lots a person approves together; a run sends what is left of a lot.
+
+To send something: draft_protocol and request_registration (once per protocol), submit_lot,
+create_plan, request_approval, then run_lot once the plan is approved. Approval is a
+person tapping a button in Discord. You cannot approve, and asking again does not help;
+poll get_plan. If you hold a grant, pass its id to request_approval.
+
+To look: list_orders finds lots, lot_stats gives counts, lot_answers gives samples or
+pages. Start with counts. Ask for full text only when you need it.
+
+When belt refuses, the error says why and what to do instead."""
+
+server = MCPServer("belt", instructions=INSTRUCTIONS)
+_transport = None  # tests put an in-process transport here
+
+
+async def _call(method: str, path: str, body: dict | None = None, **params) -> Any:
+    base, token = os.environ.get("BELT_URL", "http://localhost:8010"), os.environ.get("BELT_TOKEN")
+    if not token:
+        raise ToolError("BELT_TOKEN is not set for this MCP server, so belt cannot tell who "
+                        "is asking. Set it to your belt client token.")  # fmt: skip
+    query = {k: v for k, v in params.items() if v is not None}
+    try:
+        async with httpx.AsyncClient(base_url=base, transport=_transport, timeout=60) as client:
+            answer = await client.request(method, path, json=body, params=query,
+                                          headers={"Authorization": f"Bearer {token}"})  # fmt: skip
+    except httpx.HTTPError as error:
+        raise ToolError(f"belt could not be reached at {base}: {type(error).__name__}") from None
+    try:
+        data = answer.json()
+    except ValueError:
+        data = {"detail": answer.text[:500]}
+    if answer.status_code >= 400:
+        detail = data.get("detail", data) if isinstance(data, dict) else data
+        raise ToolError(f"belt refused ({answer.status_code}): {detail}")
+    return data
+
+
+# ---- looking -------------------------------------------------------------------------------
+
+
+@server.tool()
+async def list_orders(project: str, kind: str | None = None, contains: str | None = None,
+                      limit: int = 50, offset: int = 0) -> dict:  # fmt: skip
+    """A project's orders with their setups and lot ids. Start here to find a lot.
+    `kind` is elicitation, coding, probe or calibration; `contains` matches the name."""
+    return await _call("GET", f"/projects/{project}/orders", kind=kind, contains=contains,
+                       limit=limit, offset=offset)  # fmt: skip
+
+
+@server.tool()
+async def get_lot(lot_id: int) -> dict:
+    """What a lot is: its order, setup, size, whether it is sealed, and its runs."""
+    return await _call("GET", f"/lots/{lot_id}")
+
+
+@server.tool()
+async def lot_stats(lot_id: int) -> dict:
+    """Counts for a lot: answered and unanswered, how answers ended, who served them,
+    flags, and what every try cost. Look here before asking for answers."""
+    return await _call("GET", f"/lots/{lot_id}/stats")
+
+
+@server.tool()
+async def lot_answers(lot_id: int, limit: int = 20, offset: int = 0, sample: bool = False,
+                      contains: str | None = None, flag: str | None = None,
+                      unanswered: bool = False, full: bool = False,
+                      reasoning: bool = False) -> dict:  # fmt: skip
+    """Items of a lot with their answers, 20 at a time (200 at most). `sample` picks at
+    random. Long text is cut unless `full`; reasoning is left out unless `reasoning`."""
+    return await _call("GET", f"/lots/{lot_id}/answers", limit=limit, offset=offset,
+                       sample=sample, contains=contains, flag=flag, unanswered=unanswered,
+                       full=full, reasoning=reasoning)  # fmt: skip
+
+
+@server.tool()
+async def lot_repeats(lot_id: int, examples: int = 5) -> dict:
+    """How often the very same request, answered more than once, got different answers."""
+    return await _call("GET", f"/lots/{lot_id}/repeats", examples=examples)
+
+
+@server.tool()
+async def get_spend(project: str) -> dict:
+    """What a project's stored tries cost, by who billed and how the figure is known."""
+    return await _call("GET", f"/projects/{project}/spend")
+
+
+@server.tool()
+async def estimate(lot_id: int, mode: str = "sync") -> dict:
+    """What sending a lot could cost: the worst case and the expected figure. Spends nothing."""
+    return await _call("GET", f"/lots/{lot_id}/estimate", mode=mode)
+
+
+@server.tool()
+async def may_start(lot_id: int) -> dict:
+    """Whether a run of this lot may send right now, and if not, why and what would change it."""
+    return await _call("GET", f"/lots/{lot_id}/may-start")
+
+
+@server.tool()
+async def get_plan(plan_id: int) -> dict:
+    """A plan's status, its lots with what each has spent, and its approval requests."""
+    return await _call("GET", f"/plans/{plan_id}")
+
+
+@server.tool()
+async def list_approvals(status: str | None = None) -> list:
+    """Recent approval requests: pending, approved, denied, expired, superseded or cancelled."""
+    return await _call("GET", "/approvals", status=status)
+
+
+@server.tool()
+async def get_run(run_id: int) -> dict:
+    """How a run is going or how it ended, with counts and what it spent."""
+    return await _call("GET", f"/runs/{run_id}")
+
+
+@server.tool()
+async def get_grant(grant_id: int) -> dict:
+    """A grant's terms, whether it can be used now, and how much of it is left."""
+    return await _call("GET", f"/grants/{grant_id}")
+
+
+# ---- doing ---------------------------------------------------------------------------------
+
+
+@server.tool()
+async def draft_protocol(project: str, slug: str, spec: dict | None = None,
+                         role: str = "elicitation") -> dict:  # fmt: skip
+    """Record a protocol as a draft. Nothing can be submitted under it until a person
+    registers it (request_registration)."""
+    return await _call("POST", "/protocols",
+                       {"project": project, "slug": slug, "spec": spec or {}, "role": role})  # fmt: skip
+
+
+@server.tool()
+async def request_registration(protocol_id: int, label: str, note: str | None = None,
+                               model: str | None = None) -> dict:  # fmt: skip
+    """Ask a person to register a protocol as scratch, pilot or main. `model` is your own
+    model name, shown on the card as claimed."""
+    return await _call("POST", f"/protocols/{protocol_id}/request-registration",
+                       {"label": label, "note": note, "model": model})  # fmt: skip
+
+
+@server.tool()
+async def submit_lot(project: str, protocol: str, order: str, setup: dict, items: list[dict],
+                     params: dict, kind: str = "elicitation") -> dict:  # fmt: skip
+    """Freeze a set of requests as a lot. Sends nothing and asks nobody.
+
+    setup: {"api_provider": "openrouter", "model": "<id as OpenRouter spells it>",
+    "inference_provider": "<pin, optional>", "sampling": {"temperature": 0}, "reasoning": ...}.
+    items: [{"item_key": "...", "messages": [{"role": "user", "content": "..."}],
+    "sample_index": 0}]. To ask the same thing again on purpose, use another sample_index.
+    params: must set max_tokens. The same content submitted again is the same lot."""
+    return await _call("POST", "/lots", {"project": project, "protocol": protocol,
+                                         "order": order, "setup": setup, "items": items,
+                                         "params": params, "kind": kind})  # fmt: skip
+
+
+@server.tool()
+async def create_plan(project: str, lots: list[dict], ceiling_usd: str,
+                      note: str | None = None, funding_source: str | None = None,
+                      supersedes: int | None = None, model: str | None = None) -> dict:  # fmt: skip
+    """Record a plan as a draft. Asks nobody; call request_approval when it is final.
+
+    lots: [{"lot_id": 1, "allocation_usd": "0.50" (left out: belt's worst case),
+    "depends_on": [lot ids that must seal first], "hold_after": false,
+    "mode": "sync" or "flex", "delivery": {"concurrency": 4, "pause_after": 5,
+    "retries": 2, "timeout_s": 300} (any left out get these defaults)}].
+    To change an approved plan, create a new one with `supersedes`."""
+    return await _call("POST", "/plans", {
+        "project": project, "lots": lots, "ceiling_usd": ceiling_usd, "note": note,
+        "funding_source": funding_source, "supersedes": supersedes, "model": model})  # fmt: skip
+
+
+@server.tool()
+async def request_approval(plan_id: int, grant_id: int | None = None,
+                           expires_in_minutes: int | None = None) -> dict:  # fmt: skip
+    """Post a plan's card for a person to decide. Unanswered means no; the card waits 24
+    hours unless `expires_in_minutes` says otherwise. belt first checks that each lot's
+    route is served and refuses, saying what is served instead, if one is not. With
+    `grant_id`, the plan starts at once if it fits that grant."""
+    return await _call("POST", f"/plans/{plan_id}/request-approval", grant_id=grant_id,
+                       expires_in_minutes=expires_in_minutes)  # fmt: skip
+
+
+@server.tool()
+async def cancel_plan(plan_id: int, reason: str) -> dict:
+    """Stop a plan. Always announced where approvals are."""
+    return await _call("POST", f"/plans/{plan_id}/cancel", {"reason": reason})
+
+
+@server.tool()
+async def run_lot(lot_id: int) -> dict:
+    """Start sending what is left of a lot. Refused unless an approved plan covers it.
+    The run carries on in the background; follow it with get_run."""
+    return await _call("POST", f"/lots/{lot_id}/run")
+
+
+@server.tool()
+async def ask_again(lot_id: int) -> dict:
+    """For a lot belt stopped when its question could not be posted. Posts the question
+    for a person; it answers nothing."""
+    return await _call("POST", f"/lots/{lot_id}/ask-again")
+
+
+@server.tool()
+async def request_grant(project: str, protocol: str, ceiling_usd: str, lasts_minutes: int,
+                        funding_source: str, note: str, per_lot_usd: str | None = None,
+                        per_lot_requests: int | None = None, model: str | None = None) -> dict:  # fmt: skip
+    """Ask a person for a standing approval for small scratch work by your token: up to
+    `ceiling_usd`, for `lasts_minutes`, no lot above `per_lot_usd` (default a tenth of the
+    ceiling). Nothing is allowed until they tap."""
+    return await _call("POST", "/grants", {
+        "project": project, "protocol": protocol, "ceiling_usd": ceiling_usd,
+        "lasts_minutes": lasts_minutes, "funding_source": funding_source, "note": note,
+        "per_lot_usd": per_lot_usd, "per_lot_requests": per_lot_requests, "model": model})  # fmt: skip
+
+
+if __name__ == "__main__":
+    server.run("stdio")

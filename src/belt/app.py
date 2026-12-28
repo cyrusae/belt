@@ -14,19 +14,40 @@ from importlib.metadata import version
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from belt import api, approvals, db
+from belt import api, approvals, db, outbox, panel, runner, telemetry
 
 log = logging.getLogger(__name__)
+MAX_BODY_BYTES = 1_000_000
+BATCH_CHECK_S = 300
 EXPIRY_CHECK_S = 60.0
 
 
 def expire_once() -> int:
     """Close requests nobody answered in time. Returns how many."""
-    with db.connect() as conn:
+    with telemetry.quiet(), db.connect() as conn:
+        due = conn.execute(
+            "SELECT 1 FROM approval_request WHERE status = 'pending' AND expires_at <= now() "
+            "LIMIT 1"
+        ).fetchone()
+    if not due:
+        return 0
+    with db.connect() as conn:  # traced: closing a request and editing its card is real work
         return approvals.expire_due(conn, api.get_bot())
+
+
+def deliver_once() -> dict | None:
+    """Send whatever belt still owes the approval channel. Returns what was done, or
+    None when nothing was owed."""
+    with telemetry.quiet(), db.connect() as conn:
+        if not outbox.waiting(conn):
+            return None
+    with db.connect() as conn:
+        return approvals.deliver_owed(conn, api.get_bot())
 
 
 async def _expiry_loop() -> None:
@@ -35,9 +56,45 @@ async def _expiry_loop() -> None:
             closed = await asyncio.to_thread(expire_once)
             if closed:
                 log.info("expired %s unanswered approval request(s)", closed)
+            done = await asyncio.to_thread(deliver_once)
+            if done and done.get("failed"):
+                log.warning("still owed to the approval channel: %s", done["failed"])
         except Exception:  # keep the loop alive; the next pass tries again
             log.exception("expiry check failed")
         await asyncio.sleep(EXPIRY_CHECK_S)
+
+
+def pick_up_batches() -> int:
+    """Start collecting any batch that is at the provider with nobody waiting on it, for
+    instance after belt was restarted. A lot already being collected refuses a second run."""
+    with telemetry.quiet(), db.connect() as conn:
+        closed = runner.sweep_dead(conn)  # runs belt was stopped in the middle of
+        if closed:
+            log.info("closed %s run(s) that were interrupted", closed)
+        if not os.environ.get("OPENROUTER_API_KEY"):
+            return 0
+        lots = runner.waiting_lots(conn)
+    for lot_id in lots:
+        api._runs.submit(_collect_quietly, lot_id)
+    return len(lots)
+
+
+def _collect_quietly(lot_id: int) -> None:
+    try:
+        runner.run_lot(lot_id, api.bot_or_none())
+    except approvals.NotAllowed:
+        pass  # already being collected
+    except Exception:
+        log.exception("collecting the batch for lot %s failed", lot_id)
+
+
+async def _batch_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(pick_up_batches)
+        except Exception:
+            log.exception("looking for waiting batches failed")
+        await asyncio.sleep(BATCH_CHECK_S)
 
 
 @contextlib.asynccontextmanager
@@ -46,13 +103,67 @@ async def lifespan(_: FastAPI):
     task = None
     if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
         task = asyncio.create_task(_expiry_loop())
+    batches = asyncio.create_task(_batch_loop())
     yield
+    batches.cancel()
     if task:
         task.cancel()
 
 
+telemetry.setup_logging()
 app = FastAPI(title="belt", version=version("belt"), lifespan=lifespan)
 app.include_router(api.router)
+app.include_router(panel.router)
+
+
+class BodyLimit:
+    """Refuse a request body over MAX_BODY_BYTES before any route reads it. Plans and taps
+    are a few kilobytes; nothing belt accepts is large."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.inner(scope, receive, send)
+        declared = dict(scope["headers"]).get(b"content-length", b"0")
+        body, more = b"", True
+        too_big = declared.isdigit() and int(declared) > MAX_BODY_BYTES
+        while more and not too_big:
+            message = await receive()
+            if message["type"] != "http.request":
+                return None  # the client went away
+            body += message.get("body", b"")
+            more = message.get("more_body", False)
+            too_big = len(body) > MAX_BODY_BYTES
+        if too_big:
+            await send({"type": "http.response.start", "status": 413,
+                        "headers": [(b"content-type", b"application/json")]})  # fmt: skip
+            await send({"type": "http.response.body",
+                        "body": b'{"detail":"Request body too large."}'})  # fmt: skip
+            return None
+        sent = False
+
+        async def replay():
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return await self.inner(scope, replay, send)
+
+
+app.add_middleware(BodyLimit)
+
+
+@app.exception_handler(RequestValidationError)
+async def _refuse_without_echo(_, error: RequestValidationError) -> JSONResponse:
+    """Say which field was wrong and why, without sending the value back: the value is
+    whatever the sender chose, and it may be huge or not even encodable."""
+    problems = [{"where": ".".join(str(x) for x in e["loc"]), "problem": e["msg"]}
+                for e in error.errors()[:20]]  # fmt: skip
+    return JSONResponse({"detail": problems}, status_code=422)
 
 
 @app.get("/healthz")
@@ -67,17 +178,18 @@ def root() -> dict[str, str]:
 
 
 class Tap(BaseModel):
-    """What the approval bot sends when a button is tapped (rtfc's contract)."""
+    """What the approval bot sends when a button is tapped (rtfc's contract). The patterns
+    are rtfc's own; a tap that does not fit them did not come from a card belt posted."""
 
-    caller: str
-    request_id: str
-    hash_prefix: str
-    action: str
-    user_id: str
-    user_name: str | None = None
+    caller: str = Field(max_length=40)
+    request_id: str = Field(pattern=r"^[A-Za-z0-9_.-]{1,40}$")
+    hash_prefix: str = Field(pattern=rf"^[0-9a-f]{{{approvals.HASH_PREFIX}}}$")
+    action: str = Field(pattern=r"^[a-z0-9_]{1,24}$")
+    user_id: str = Field(pattern=r"^[0-9]{1,20}$")
+    user_name: str | None = Field(default=None, max_length=100, pattern=r"^[^\x00]*$")
     tapped_at: datetime
-    channel_id: str | None = None
-    message_id: str | None = None
+    channel_id: str | None = Field(default=None, pattern=r"^[0-9]{1,20}$")
+    message_id: str | None = Field(default=None, pattern=r"^[0-9]{1,20}$")
 
 
 _bearer = HTTPBearer(auto_error=False)
@@ -98,5 +210,16 @@ def _from_bot(
 @app.post("/approvals/taps", dependencies=[Depends(_from_bot)])
 def approvals_tap(tap: Tap) -> dict:
     """Apply a tap and answer with what the card should now show."""
+    telemetry.annotate(request_id=tap.request_id, action=tap.action)
+    if tap.caller != os.environ.get("BELT_CALLER_NAME", "belt"):
+        telemetry.TAPS.add(1, {"result": "wrong_caller"})
+        raise HTTPException(403, "This tap is addressed to another caller.")
     with db.connect() as conn:
-        return approvals.handle_tap(conn, tap.model_dump())
+        outcome = approvals.handle_tap(conn, tap.model_dump())
+        result = conn.execute(
+            "SELECT result FROM approval_tap WHERE request_id = %s ORDER BY id DESC LIMIT 1",
+            (tap.request_id,),
+        ).fetchone()
+    telemetry.annotate(result=result and result[0], status=outcome.get("status"))
+    telemetry.TAPS.add(1, {"result": result[0] if result else "unrecorded"})
+    return outcome

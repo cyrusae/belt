@@ -1,0 +1,38 @@
+# The dev database: a small Postgres 19 run by the CNPG operator that cyrusae/infra
+# installs. Applied once by hand, not by Skaffold, so it outlives `skaffold dev`:
+#
+#   kubectl apply -f k8s/namespace.yaml -f k8s/dev-database.yaml
+#
+# Renovate does not watch this file: when production's Postgres image is bumped in
+# cyrusae/infra, bump imageName here to match.
+#
+# It holds test data only and has no backups. Deleting this object, or the belt-dev
+# namespace, deletes the data. Settings follow production's (infra apps/belt/database.yaml).
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: belt-db
+  namespace: belt-dev
+spec:
+  instances: 1
+  imageName: ghcr.io/cloudnative-pg/postgresql:19.0-standard-trixie
+  affinity:
+    nodeSelector:
+      dawnfire.casa/storage: "true"
+  enablePDB: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      memory: 512Mi
+  storage:
+    storageClass: longhorn-bulk
+    size: 5Gi
+  bootstrap:
+    initdb:
+      database: belt
+      owner: belt
+      encoding: UTF8
+      localeProvider: builtin
+      builtinLocale: C.UTF-8

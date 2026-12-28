@@ -1,0 +1,569 @@
+"""The runner: sends a lot's requests and records what comes back. This is the only code
+in belt that spends money.
+
+Rules it keeps:
+
+- Before each request it sets aside that request's worst-case cost. Money spent plus
+  money set aside may never pass the lot's allocation or the plan's ceiling. The check
+  locks the plan's row, so it also sees a Pause all tap or a cancel at once.
+- Every try is stored as its own response, failures included, with what it cost. Where
+  the cost is unknown (the answer was lost or unreadable) the worst case is recorded.
+- A request already answered in this project is not sent again.
+- Trouble pauses and asks. After several failures in a row the runner pauses the whole
+  plan, which only a Resume tap undoes, and says why on the plan's card.
+
+It retries one thing only: a refusal that says "not now" (429 or 503) or a connection
+that was never made. A lost or unreadable answer is not retried, because the request
+may have been carried out and billed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import time
+import uuid
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from decimal import Decimal
+
+import psycopg
+
+from belt import checkpoints, db, outbox, prices, routes, telemetry
+from belt.approvals import NotAllowed, deliver_owed, start_refusal
+from belt.bot import Bot
+from belt.outside import OutsideError, fetch_json
+from belt.providers import openrouter
+
+log = logging.getLogger(__name__)
+
+BACKOFF_S = 2.0
+BACKOFF_MAX_S = 30.0
+MAX_ANSWER_BYTES = 5_000_000
+LOCK_SPACE = 7001  # advisory-lock namespace: one live run per lot
+NOT_NOW = (429, 503)
+
+
+@dataclass
+class Settings:
+    """Where to send and with what key. How a lot is sent (requests at a time, when to
+    pause, retries, the time limit) is not here: the runner takes those from the plan, so
+    they are what the approval covered."""
+
+    backoff_s: float = BACKOFF_S
+    batch_poll_s: float = 60.0  # how often a submitted batch is asked about
+    batch_window: str = "24h"  # how long the provider may take
+    batch_http_s: float = 120.0  # for one call about a batch
+    url: str = openrouter.URL
+    key: str | None = None  # default: the environment
+    account: str | None = None
+
+
+@dataclass
+class _Work:
+    request_id: int
+    body: dict
+    seed: int | None
+    lot_item_ids: list[int]
+    worst: Decimal
+    tries: list[dict] = field(default_factory=list)
+
+
+def _clean(value, secret: str):
+    """Make text from outside storable and free of the key: no NUL, no half characters."""
+    if isinstance(value, str):
+        text = value.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+        return text.replace(secret, "[key removed]") if secret else text
+    if isinstance(value, dict):
+        return {_clean(k, secret): _clean(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean(v, secret) for v in value]
+    return value
+
+
+def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, key: str,
+          delivery: dict, mode: str = "sync") -> None:  # fmt: skip
+    """Runs in a worker thread. Touches no database; fills in `work.tries`."""
+    payload = openrouter.build(setup, work.body, lot_params, work.seed, mode)
+    for attempt in range(1, delivery["retries"] + 2):
+        started = datetime.now(UTC)
+        retry_after = None
+        try:
+            body = fetch_json("POST", s.url, deadline_s=delivery["timeout_s"], body=payload,
+                              headers={"Authorization": f"Bearer {key}"},
+                              max_bytes=MAX_ANSWER_BYTES)  # fmt: skip
+        except OutsideError as error:
+            # A clean refusal costs nothing. So does a connection that was never made.
+            # Anything else may have been carried out: record the worst case.
+            refused = error.status is not None and error.status >= 300
+            free = refused or not error.reached
+            answer = {"status": "error", "error": str(error), "flags": [],
+                      "cost_usd": None if free else work.worst,
+                      "cost_source": None if free else "assumed worst case: answer unusable",
+                      "raw": None}  # fmt: skip
+            again = error.status in NOT_NOW or not error.reached
+            retry_after = getattr(error, "retry_after", None)
+        else:
+            answer = openrouter.read(body, setup, price, mode)
+            answer["raw"] = body
+            refused = answer.pop("refused", None)
+            if refused is not None:
+                answer["flags"].append("refused_inside_a_200")  # costs nothing
+            elif answer["cost_usd"] is None:
+                answer.update(cost_usd=work.worst, cost_source="assumed worst case: no usage")
+            elif answer["cost_usd"] > work.worst:
+                answer["flags"].append("cost_above_worst_case")
+            again = refused in NOT_NOW
+        answer.update(attempt=attempt, started_at=started, ended_at=datetime.now(UTC))
+        work.tries.append(_clean(answer, key))
+        if not again or attempt > delivery["retries"]:
+            return
+        time.sleep(min(retry_after or s.backoff_s * 2 ** (attempt - 1), BACKOFF_MAX_S))
+
+
+def _covering_plan(conn: psycopg.Connection, lot_id: int):
+    return conn.execute(
+        "SELECT p.id, p.status, pl.allocation_usd, p.ceiling_usd, pl.mode, pl.delivery, "
+        "pl.state, p.pause_note, pl.hold_after FROM plan_lot pl "
+        "JOIN plan p ON p.id = pl.plan_id WHERE pl.lot_id = %s "
+        "AND p.status IN ('approved', 'paused') ORDER BY p.id DESC LIMIT 1",
+        (lot_id,),
+    ).fetchone()
+
+
+def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
+             amount: Decimal) -> str | None:  # fmt: skip
+    """Set `amount` aside for one request, or say why not. One transaction, holding the
+    plan's row, so two runs under one plan cannot both take the last of the ceiling."""
+    status, ceiling = conn.execute(
+        "SELECT status, ceiling_usd FROM plan WHERE id = %s FOR UPDATE", (plan_id,)
+    ).fetchone()
+    if status != "approved":
+        conn.rollback()
+        return f"plan_{status}"
+    allocation, lot_state = conn.execute(
+        "SELECT allocation_usd, state FROM plan_lot WHERE plan_id = %s AND lot_id = %s",
+        (plan_id, lot_id),
+    ).fetchone()
+    if lot_state != "active":  # halted or paused by a person while this run was sending
+        conn.rollback()
+        return f"lot_{lot_state}"
+    rows = conn.execute(
+        "SELECT r.lot_id, COALESCE((SELECT sum(x.cost_usd::numeric) FROM response x "
+        "WHERE x.run_id = r.id), 0)::numeric + r.reserved_usd FROM run r WHERE r.plan_id = %s",
+        (plan_id,),
+    ).fetchall()
+    in_plan = sum((Decimal(v) for _, v in rows), Decimal(0))
+    in_lot = sum((Decimal(v) for owner, v in rows if owner == lot_id), Decimal(0))
+    if in_lot + amount > allocation:
+        conn.rollback()
+        return "stopped_allocation"
+    if in_plan + amount > ceiling:
+        conn.rollback()
+        return "stopped_ceiling"
+    conn.execute("UPDATE run SET reserved_usd = reserved_usd + %s WHERE id = %s", (amount, run_id))
+    conn.commit()
+    return None
+
+
+def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "sync") -> bool:
+    """Store every try, release the money set aside, and say whether the request is answered."""
+    response_id = None
+    for t in work.tries:
+        extra = {"flags": t["flags"]}
+        if t.get("raw") is not None:
+            extra["raw"] = t["raw"]
+        response_id = conn.execute(
+            "INSERT INTO response (request_id, run_id, status, response_text, reasoning_text, "
+            "finish_reason, error, prompt_tokens, completion_tokens, reasoning_tokens, cost_usd, "
+            "cost_source, served_by, served_model, service_tier, started_at, ended_at, attempt, "
+            "extra) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, "
+            "%s, %s) RETURNING id",
+            (work.request_id, run_id, t["status"], t.get("response_text"), t.get("reasoning_text"),
+             t.get("finish_reason"), t.get("error"), t.get("prompt_tokens"),
+             t.get("completion_tokens"), t.get("reasoning_tokens"),
+             None if t["cost_usd"] is None else float(t["cost_usd"]), t.get("cost_source"),
+             t.get("served_by"), t.get("served_model"), t.get("service_tier"), t["started_at"],
+             t["ended_at"], t["attempt"], json.dumps(extra, ensure_ascii=False)),
+        ).fetchone()[0]  # fmt: skip
+        telemetry.tried("openrouter", mode, t["status"], t["cost_usd"])
+    ok = bool(work.tries) and work.tries[-1]["status"] == "ok"
+    for lot_item_id in work.lot_item_ids:
+        conn.execute(
+            "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT (run_id, lot_item_id) DO UPDATE "
+            "SET outcome = EXCLUDED.outcome, response_id = EXCLUDED.response_id",
+            (run_id, lot_item_id, "ok" if ok else "error", response_id),
+        )
+    conn.execute(
+        "UPDATE run SET reserved_usd = GREATEST(reserved_usd - %s, 0) WHERE id = %s",
+        (work.worst, run_id),
+    )
+    conn.commit()
+    return ok
+
+
+STOPPED = {
+    "stopped_allocation": "The next request could pass this lot's allocation. Sending it needs "
+                          "a superseding plan with a larger allocation, and approval.",
+    "stopped_ceiling": "The next request could pass the plan's ceiling.",
+    "plan_paused": "The plan was paused. Requests already sent were allowed to finish.",
+    "plan_cancelled": "The plan was cancelled. Requests already sent were allowed to finish.",
+    "submit_refused": "The provider refused the batch. Nothing was sent.",
+    "lot_halted": "This lot was halted. Requests already sent were allowed to finish.",
+    "lot_paused": "This lot was paused. Requests already sent were allowed to finish.",
+}  # fmt: skip
+
+
+def run_lot(lot_id: int, bot: Bot | None = None, settings: Settings | None = None,
+            started: Future | None = None) -> dict:  # fmt: skip
+    """Send what is left of a lot under its approved plan. Returns the run's summary.
+
+    Raises NotAllowed, with a reason written for an agent, if the run may not start.
+    `started`, if given, receives the run id (or the refusal) as soon as it is known.
+    """
+    s = settings or Settings()
+    conn = db.connect()
+    try:
+        try:
+            run_id, ctx = _begin(conn, lot_id, s)
+        except BaseException as error:
+            if started is not None:
+                started.set_exception(error)
+            raise
+        if started is not None:
+            started.set_result(run_id)
+        try:
+            with telemetry.run_span(lot_id) as span:
+                summary = _carry_out(conn, run_id, lot_id, bot, s, ctx)
+                for key in ("run_id", "plan_id", "state", "ok", "error", "cached", "requests_sent"):
+                    if summary.get(key) is not None:
+                        span.set_attribute(f"belt.{key}", summary[key])
+                span.set_attribute("belt.mode", ctx["mode"])
+            telemetry.RUNS_ENDED.add(1, {"mode": ctx["mode"], "state": summary["state"]})
+            return summary
+        except BaseException as error:
+            conn.rollback()
+            # A run with a batch at the provider keeps its state and its money set aside:
+            # the answers are still coming and can be collected by running the lot again.
+            conn.execute(
+                "UPDATE run SET state = 'crashed', status = 'incomplete', ended_at = now(), "
+                "reserved_usd = 0 WHERE id = %s AND state <> 'submitted'",
+                (run_id,),
+            )
+            conn.execute("UPDATE run SET note = %s WHERE id = %s",
+                         (f"belt failed: {type(error).__name__}: {error}"[:500], run_id))  # fmt: skip
+            conn.commit()
+            raise
+    finally:
+        conn.close()  # also gives up the lot's lock
+
+
+def key_tag(key: str) -> str:
+    """A short fingerprint of a provider key, for telling runs on one key from runs on
+    another. Not the key, and not reversible."""
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def _lock(conn: psycopg.Connection, lot_id: int) -> bool:
+    got = conn.execute("SELECT pg_try_advisory_lock(%s, %s)", (LOCK_SPACE, lot_id)).fetchone()[0]
+    conn.commit()
+    return got
+
+
+def _price(conn: psycopg.Connection, setup: dict, mode: str) -> dict | None:
+    """The price that bounds a request. OpenRouter lists batch prices under `<model>:batch`,
+    and they are not always the lower ones, so a batch is bounded by the higher of the two."""
+    price = prices.lookup(conn, "openrouter", setup["route_model_id"], setup["inference_provider"])
+    if price is None or mode != "batch":
+        return price
+    other = prices.lookup(conn, "openrouter", setup["route_model_id"] + ":batch",
+                          setup["inference_provider"])  # fmt: skip
+    if other is None:
+        return price
+    return {**price, "prompt_usd": max(price["prompt_usd"], other["prompt_usd"]),
+            "completion_usd": max(price["completion_usd"], other["completion_usd"])}  # fmt: skip
+
+
+def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dict]:
+    row = conn.execute(
+        "SELECT l.params, s.id, s.route_model_id, s.api_provider, s.inference_provider, "
+        's.precision, s.reasoning, s.sampling FROM lot l JOIN "order" o ON o.id = l.order_id '
+        "JOIN setup s ON s.id = o.setup_id WHERE l.id = %s",
+        (lot_id,),
+    ).fetchone()
+    if row is None:
+        raise NotAllowed(f"There is no lot {lot_id}.")
+    lot_params = row[0]
+    setup = dict(zip(("id", "route_model_id", "api_provider", "inference_provider", "precision",
+                      "reasoning", "sampling"), row[1:], strict=True))  # fmt: skip
+    key = s.key or os.environ.get(openrouter.KEY_ENV)
+    waiting = conn.execute(
+        "SELECT u.id, u.plan_id, pl.delivery, pl.hold_after FROM run u JOIN plan_lot pl "
+        "ON pl.plan_id = u.plan_id AND pl.lot_id = u.lot_id WHERE u.lot_id = %s "
+        "AND u.state = 'submitted' ORDER BY u.id DESC LIMIT 1",
+        (lot_id,),
+    ).fetchone()
+    if waiting:
+        # A batch is at the provider. Collecting it sends nothing new, so it goes ahead
+        # whatever has happened to the plan since.
+        if not key:
+            raise NotAllowed(f"{openrouter.KEY_ENV} is not set where belt runs.")
+        if not _lock(conn, lot_id):
+            raise NotAllowed(f"Lot {lot_id} is already being run.")
+        price = _price(conn, setup, "batch")
+        return waiting[0], {"plan_id": waiting[1], "setup": setup, "lot_params": lot_params,
+                            "price": price, "key": key, "limit": lot_params.get("max_tokens") or 0,
+                            "delivery": waiting[2], "hold_after": waiting[3], "mode": "batch",
+                            "resume": True}  # fmt: skip
+    plan = _covering_plan(conn, lot_id)
+    if plan is None:
+        raise NotAllowed(f"No approved plan covers lot {lot_id}. Create a plan that lists it "
+                         "and request approval; only a person can approve.")  # fmt: skip
+    plan_id, status, _, _, mode, delivery, lot_state, pause_note, hold_after = plan
+    refusal = start_refusal(conn, plan_id, lot_id, status, lot_state, pause_note)
+    if refusal:
+        raise NotAllowed(refusal)
+    if setup["api_provider"] != "openrouter":
+        raise NotAllowed(f"Lot {lot_id} goes through {setup['api_provider']}; only openrouter "
+                         "can be sent so far.")  # fmt: skip
+    limit = lot_params.get("max_tokens")
+    if type(limit) is not int or limit <= 0:
+        raise NotAllowed(f"Lot {lot_id} sets no max_tokens, so the cost of a request has no "
+                         "bound. Imported lots cannot be re-sent as they are.")  # fmt: skip
+    price = _price(conn, setup, mode)
+    if price is None:
+        raise NotAllowed(f"belt has no price for {setup['route_model_id']} on openrouter, so it "
+                         "cannot bound what a request costs. Record one first.")  # fmt: skip
+    if not key:
+        raise NotAllowed(f"{openrouter.KEY_ENV} is not set where belt runs.")
+    if not _lock(conn, lot_id):
+        raise NotAllowed(f"Lot {lot_id} is already being run.")
+    # Holding the lock means any other run of this lot marked as running is dead.
+    conn.execute(
+        "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, "
+        "ended_at = COALESCE(ended_at, now()), note = 'belt stopped while this was running' "
+        "WHERE lot_id = %s AND state = 'running'",
+        (lot_id,),
+    )
+    run_id = conn.execute(
+        "INSERT INTO run (lot_id, plan_id, mode, account, started_at, state, key_tag) "
+        "VALUES (%s, %s, %s, %s, now(), 'running', %s) RETURNING id",
+        (lot_id, plan_id, mode, s.account, key_tag(key)),
+    ).fetchone()[0]
+    conn.commit()
+    _note_route(conn, run_id, setup, mode)
+    return run_id, {"plan_id": plan_id, "setup": setup, "lot_params": lot_params,
+                    "price": price, "key": key, "limit": limit, "delivery": delivery,
+                    "hold_after": hold_after, "mode": mode}  # fmt: skip
+
+
+def _note_route(conn: psycopg.Connection, run_id: int, setup: dict, mode: str) -> None:
+    """Keep what OpenRouter's listing says about this route as the run starts: above all
+    the precision, which no response reports. Never holds a run up."""
+    if os.environ.get("BELT_ROUTE_CHECK", "on") == "off":
+        return
+    try:
+        route = routes.seen(setup["route_model_id"], setup["inference_provider"], mode)
+    except Exception:  # noqa: BLE001 (a record worth having, not worth failing a run for)
+        return
+    if route:
+        conn.execute("UPDATE run SET legacy = jsonb_set(legacy, '{route_seen}', %s::jsonb) "
+                     "WHERE id = %s", (json.dumps(route), run_id))  # fmt: skip
+        conn.commit()
+
+
+def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) -> tuple:
+    """Send one request at a time, several at once. Returns why it stopped (or None), how
+    many were sent, and the run of failures it ended on."""
+    plan_id, setup, price = ctx["plan_id"], ctx["setup"], ctx["price"]
+    delivery = ctx["delivery"]
+    pending = list(todo.values())
+    flying: dict[Future, _Work] = {}
+    stop, failures_in_a_row, last_error, sent = None, 0, None, 0
+    with ThreadPoolExecutor(delivery["concurrency"]) as pool:
+        while flying or (pending and not stop):
+            while pending and not stop and len(flying) < delivery["concurrency"]:
+                stop = _reserve(conn, run_id, plan_id, lot_id, pending[0].worst)
+                if stop:
+                    break
+                work = pending.pop(0)
+                sent += 1
+                flying[pool.submit(_send, work, setup, ctx["lot_params"], price, s,
+                                   ctx["key"], delivery, ctx["mode"])] = work  # fmt: skip
+            if not flying:
+                break
+            done, _ = wait(flying, return_when=FIRST_COMPLETED)
+            for future in done:
+                work = flying.pop(future)
+                crash = future.exception()
+                if crash is not None:  # a bug in belt, not an answer: the request was sent
+                    now = datetime.now(UTC)
+                    work.tries.append({
+                        "status": "error", "flags": [], "attempt": len(work.tries) + 1,
+                        "error": f"belt failed reading the answer: {type(crash).__name__}",
+                        "cost_usd": work.worst, "started_at": now, "ended_at": now,
+                        "cost_source": "assumed worst case: answer unusable"})  # fmt: skip
+                if _record(conn, run_id, work, ctx["mode"]):
+                    failures_in_a_row = 0
+                else:
+                    failures_in_a_row += 1
+                    last_error = work.tries[-1].get("error")
+                    if failures_in_a_row >= delivery["pause_after"] and not stop:
+                        stop = "paused_failures"
+    return stop, sent, failures_in_a_row, last_error
+
+
+def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx: dict) -> dict:
+    plan_id, price = ctx["plan_id"], ctx["price"]
+    project_wide = conn.execute(
+        "SELECT li.id, q.id, q.body, q.seed, (SELECT max(r.id) FROM response r "
+        "WHERE r.request_id = q.id AND r.status = 'ok') FROM lot_item li "
+        "JOIN request q ON q.id = li.request_id WHERE li.lot_id = %s ORDER BY li.id",
+        (lot_id,),
+    ).fetchall()
+    todo: dict[int, _Work] = {}
+    cached = 0
+    for lot_item_id, request_id, body, seed, answered_by in project_wide:
+        if answered_by is not None:
+            conn.execute(
+                "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
+                "VALUES (%s, %s, 'cached', %s) ON CONFLICT DO NOTHING",
+                (run_id, lot_item_id, answered_by),
+            )
+            cached += 1
+        elif request_id in todo:
+            todo[request_id].lot_item_ids.append(lot_item_id)
+        else:
+            worst = openrouter.worst_cost(price, body, ctx["limit"]) if price else Decimal(0)
+            todo[request_id] = _Work(request_id, body, seed, [lot_item_id], worst)
+    conn.commit()
+
+    if ctx["mode"] == "batch":
+        from belt import batch
+
+        outcome = batch.carry_out(conn, run_id, lot_id, s, ctx, todo)
+        if isinstance(outcome, str):  # still at the provider; run the lot again to collect
+            return {"run_id": run_id, "lot_id": lot_id, "plan_id": plan_id, "state": "submitted",
+                    "status": "incomplete", "note": outcome}  # fmt: skip
+        stop, sent, batch_note = outcome
+        failures_in_a_row, last_error = 0, None
+    else:
+        stop, sent, failures_in_a_row, last_error = _sync(conn, run_id, lot_id, s, ctx, todo)
+        batch_note = None
+
+    counts = dict(conn.execute(
+        "SELECT outcome, count(*) FROM run_item WHERE run_id = %s GROUP BY outcome", (run_id,)
+    ).fetchall())  # fmt: skip
+    cost = Decimal(str(conn.execute(
+        "SELECT COALESCE(sum(cost_usd::numeric), 0) FROM response WHERE run_id = %s", (run_id,)
+    ).fetchone()[0]))  # fmt: skip
+    left = len(project_wide) - sum(counts.values())
+    complete = left == 0 and not counts.get("error")
+    note = None
+    if stop == "paused_failures":
+        note = (f"{failures_in_a_row} requests in a row failed, so belt paused this lot. "
+                f"The last failure: {last_error}")[:900]  # fmt: skip
+    elif stop:
+        note = batch_note or STOPPED.get(stop, f"The plan is {stop.removeprefix('plan_')}.")
+    conn.execute(
+        "UPDATE run SET state = %s, status = %s, ended_at = now(), cost_usd = %s, "
+        "reserved_usd = 0, note = %s WHERE id = %s",
+        (stop or "finished", "completed" if complete else "incomplete", float(cost), note, run_id),
+    )
+    conn.commit()
+    sealed = complete and checkpoints.seal_if_complete(conn, lot_id, run_id)
+    summary = {"run_id": run_id, "lot_id": lot_id, "plan_id": plan_id,
+               "state": stop or "finished", "status": "completed" if complete else "incomplete",
+               "items": len(project_wide), "ok": counts.get("ok", 0),
+               "error": counts.get("error", 0), "cached": counts.get("cached", 0),
+               "not_sent": left, "requests_sent": sent, "cost_usd": str(cost), "note": note,
+               "sealed": sealed}  # fmt: skip
+    slug = conn.execute(
+        'SELECT o.slug FROM lot l JOIN "order" o ON o.id = l.order_id WHERE l.id = %s', (lot_id,)
+    ).fetchone()[0]
+    facts = checkpoints.run_facts(summary, slug)
+    if stop == "paused_failures":
+        # The lot stops and a person is asked. The rest of the plan carries on.
+        checkpoints.stop_and_ask(conn, bot, plan_id, lot_id, "failures", note, facts)
+    elif stop in ("stopped_allocation", "stopped_ceiling"):
+        _tell(conn, bot, summary, facts)
+    if sealed and ctx["hold_after"]:
+        held = (f"Lot {slug} sealed with all {len(project_wide):,} items answered. "
+                f"Plan {plan_id} said to stop here for a look.")  # fmt: skip
+        checkpoints.stop_and_ask(conn, bot, plan_id, lot_id, "hold_point", held, facts)
+        summary["holding"] = True
+    return summary
+
+
+def _tell(conn: psycopg.Connection, bot: Bot | None, summary: dict, facts: list[dict]) -> None:
+    """Say under the plan's card that a run stopped at its limit. Recorded as owed and
+    delivered when the approval bot can be reached."""
+    card = conn.execute(
+        "SELECT content_hash, message_id FROM approval_request WHERE plan_id = %s "
+        "AND kind = 'plan' AND message_id IS NOT NULL ORDER BY requested_at DESC LIMIT 1",
+        (summary["plan_id"],),
+    ).fetchone()
+    outbox.owe_notice(conn, summary["plan_id"], {
+        **({"reply_to": card[1]} if card else {}),
+        "request_id": f"r{summary['run_id']}-{uuid.uuid4().hex[:12]}",
+        "content_hash": card[0] if card else uuid.uuid4().hex * 2,
+        "title": f"Run {summary['run_id']} stopped at its limit",
+        "status": "stopped", "tone": "warn", "requester": [],
+        "sections": [{"provenance": "computed", "title": "Run", "facts": facts},
+                     {"provenance": "computed", "title": "Why it stopped",
+                      "text": summary["note"][:900]}],
+    })  # fmt: skip
+    conn.commit()
+    deliver_owed(conn, bot)
+
+
+def sweep_dead(conn: psycopg.Connection) -> int:
+    """Close runs marked as sending that nothing is sending any more (belt was stopped
+    mid-run) and release the money they had set aside. A live run holds its lot's lock,
+    so a lot whose lock is free has no live run."""
+    closed = 0
+    for run_id, lot_id in conn.execute(
+        "SELECT id, lot_id FROM run WHERE state = 'running' ORDER BY id"
+    ).fetchall():
+        if not _lock(conn, lot_id):
+            continue
+        try:
+            closed += conn.execute(
+                "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, "
+                "ended_at = COALESCE(ended_at, now()), "
+                "note = 'belt stopped while this was running' WHERE id = %s AND state = 'running'",
+                (run_id,),
+            ).rowcount
+            conn.commit()
+        finally:
+            conn.execute("SELECT pg_advisory_unlock(%s, %s)", (LOCK_SPACE, lot_id))
+            conn.commit()
+    return closed
+
+
+def waiting_lots(conn: psycopg.Connection) -> list[int]:
+    """Lots with a batch still at the provider."""
+    return [r[0] for r in conn.execute(
+        "SELECT DISTINCT lot_id FROM run WHERE state = 'submitted' ORDER BY 1")]  # fmt: skip
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    p = argparse.ArgumentParser(description="Send what is left of a lot under its approved plan.")
+    p.add_argument("lot_id", type=int)
+    args = p.parse_args(argv)
+    try:
+        print(json.dumps(run_lot(args.lot_id), indent=1))
+    except NotAllowed as refusal:
+        print(refusal)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
