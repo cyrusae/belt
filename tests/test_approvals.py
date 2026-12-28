@@ -292,6 +292,14 @@ def test_a_budget_under_a_cent_reads_as_a_cent_or_under(conn, lots):  # noqa: F8
     approvals.request_approval(conn, bot, plan_id, now=NOW)
     head, rows = bot.asks[-1]["sections"][0], bot.asks[-1]["sections"][1]
     # Each lot's cent is a ceiling on its figure, so the rows need not add up to the total.
+    # Each row is titled with its lot's own name (what is left once the shared part is cut).
+    names = [r[0] for r in conn.execute(
+        'SELECT o.slug FROM lot l JOIN "order" o ON o.id = l.order_id WHERE l.id = ANY(%s)',
+        (lots,))]  # fmt: skip
+    prefix, suffix = approvals.shared_name(names)
+    expected = sorted(n[len(prefix) : len(n) - len(suffix)] or n for n in names)
+    assert sorted(r["title"] for r in rows["rows"]) == expected
+    assert not {r["title"] for r in rows["rows"]} & set(approvals.DELIVERY)
     money = [f for row in rows["rows"] for f in row["facts"] if f["role"] == "money"]
     assert len(money) == len(lots) > 1
     assert all((f["value"], f["note"]) == ("$0.01", "or under") for f in money)

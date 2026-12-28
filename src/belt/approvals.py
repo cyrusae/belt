@@ -287,10 +287,10 @@ def _lot_row(x: dict, prefix: str = "", suffix: str = "") -> dict:
         facts.append(_fact(x["mode"]))
     if x["hold_after"]:
         facts.append(_fact("hold after"))
-    for name in DELIVERY:  # only what differs from the default; the card's head has the rest
-        if x["delivery"][name] != DELIVERY_DEFAULTS[name]:
-            facts.append(_fact(DELIVERY[name][3].format(x["delivery"][name])[:80],
-                               note=f"default {DELIVERY_DEFAULTS[name]}"))  # fmt: skip
+    for setting in DELIVERY:  # only what differs from the default; the head has the rest
+        if x["delivery"][setting] != DELIVERY_DEFAULTS[setting]:
+            facts.append(_fact(DELIVERY[setting][3].format(x["delivery"][setting])[:80],
+                               note=f"default {DELIVERY_DEFAULTS[setting]}"))  # fmt: skip
     return {"title": name[:80], "facts": facts[:6]}
 
 
