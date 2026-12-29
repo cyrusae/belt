@@ -450,3 +450,84 @@ def test_room_held_for_a_lost_request_is_given_back(conn, world):  # noqa: F811
     assert conn.execute("SELECT reserved_bytes, reserved_tokens, stored_bytes FROM run "
                         "WHERE id = %s", (run_id,)).fetchone() == (0, 0, 0)  # fmt: skip
     assert count(conn, "SELECT extra->'flags' FROM response") == ["belt_stopped"]
+
+
+# ---- a second copy of capture files ---------------------------------------------------------
+
+
+def files_run(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    """A lot whose captures went to files: returns (capture dir, the parts, response ids)."""
+    root = tmp_path / "captures"
+    monkeypatch.setenv("BELT_CAPTURE_DIR", str(root))
+    monkeypatch.setattr(captures, "PART_BYTES", 2500)
+    lot_id = capture_lot(conn, "lp", n=3)
+    approve(conn, world, [{"lot_id": lot_id, "store_captures": "files"}])
+    with Hostile("ok", good=capturing()) as server:
+        register(conn, server)
+        assert go(lot_id, world)["ok"] == 3
+    ids = [r[0] for r in conn.execute("SELECT id FROM response ORDER BY id").fetchall()]
+    return root, sorted(root.rglob("part-*.jsonl.gz")), ids
+
+
+def test_capture_files_are_copied_checked_and_brought_back(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    root, parts, ids = files_run(conn, world, monkeypatch, tmp_path)
+    assert captures.status(conn)["only_copy"] == len(parts) >= 2
+    assert captures.backup(conn)["note"].startswith("no capture directory or no destination")
+
+    second = tmp_path / "second-disk"
+    monkeypatch.setenv("BELT_CAPTURE_BACKUP", str(second))
+    done = captures.backup(conn)
+    assert done == {"copied": len(parts), "failed": []}
+    assert captures.backup(conn)["copied"] == 0  # nothing left to do
+    relative = parts[0].relative_to(root)
+    assert (second / relative).read_bytes() == parts[0].read_bytes()
+    said = captures.status(conn)
+    assert (said["with_a_checked_copy"], said["only_copy"]) == (len(parts), 0)
+    assert count(conn, "SELECT count(*) FROM artifact_location WHERE uri LIKE 'backup:%%' "
+                       "AND verified_at IS NOT NULL") == len(parts)  # fmt: skip
+
+    # The capture directory loses a file: reading brings it back from the copy.
+    parts[0].unlink()
+    assert captures.read(conn, ids[0])["logprobs"] == LP and parts[0].is_file()
+    # A copy that has rotted is not used, and the reader is told.
+    parts[0].unlink()
+    (second / relative).write_bytes(b"not what was copied")
+    with pytest.raises(FileNotFoundError, match="has no usable copy"):
+        captures.read(conn, ids[0])
+    assert not list(root.rglob("*.restoring"))
+
+
+def test_a_copy_that_does_not_read_back_right_is_not_recorded(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    root, parts, _ = files_run(conn, world, monkeypatch, tmp_path)
+    # A stand-in for rclone: "copies" to a folder, and can be told to corrupt what it copies.
+    remote, tool = tmp_path / "remote", tmp_path / "bin" / "rclone"
+    tool.parent.mkdir()
+    tool.write_text(f"""#!/bin/sh
+shift 2  # --cache-dir DIR
+cmd=$1; shift
+case $cmd in
+  copyto) [ "$1" = "--immutable" ] && shift
+          dst={remote}/${{2#fake:}}; mkdir -p "$(dirname "$dst")"
+          if [ -n "$RCLONE_FAKE_CORRUPT" ]; then echo broken > "$dst"; else cp "$1" "$dst"; fi ;;
+  hashsum) f={remote}/${{3#fake:}}; printf '%s  %s\\n' "$(shasum -a 256 "$f" | cut -d' ' -f1)" x ;;
+  *) echo "unknown $cmd" >&2; exit 2 ;;
+esac
+""")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{__import__('os').environ['PATH']}")
+    monkeypatch.setenv("BELT_CAPTURE_BACKUP", "fake:belt-captures")
+    monkeypatch.setenv("RCLONE_FAKE_CORRUPT", "1")
+    bad = captures.backup(conn)
+    assert bad["copied"] == 0 and len(bad["failed"]) == len(parts)
+    assert "reads back as" in bad["failed"][0]["why"]
+    assert captures.status(conn)["with_a_checked_copy"] == 0  # nothing claimed
+
+    monkeypatch.delenv("RCLONE_FAKE_CORRUPT")
+    assert captures.backup(conn) == {"copied": len(parts), "failed": []}
+    kept = count(conn, "SELECT uri FROM artifact_location WHERE uri LIKE 'backup:%%' ORDER BY id LIMIT 1")
+    assert kept == "backup:fake:belt-captures/" + str(parts[0].relative_to(root))
+    assert captures.main(["status"]) == 0 and captures.main(["nonsense"]) == 1
+    # With no rclone at all, it says so and claims nothing.
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setenv("BELT_CAPTURE_BACKUP", "other:place")
+    assert "rclone is not installed" in captures.backup(conn)["failed"][0]["why"]

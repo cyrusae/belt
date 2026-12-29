@@ -108,6 +108,28 @@ async def _batch_loop() -> None:
         await asyncio.sleep(BATCH_CHECK_S)
 
 
+BACKUP_CHECK_S = 600
+
+
+def backup_once() -> dict:
+    """Copy capture files that have no checked copy yet to BELT_CAPTURE_BACKUP."""
+    with telemetry.quiet(), db.connect() as conn:
+        return captures.backup(conn)
+
+
+async def _backup_loop() -> None:
+    while True:
+        try:
+            done = await asyncio.to_thread(backup_once)
+            if done["copied"]:
+                log.info("copied %s capture file(s) to the backup", done["copied"])
+            for failed in done["failed"]:
+                log.warning("capture file %s was not copied: %s", failed["file"], failed["why"])
+        except Exception:
+            log.exception("copying capture files failed")
+        await asyncio.sleep(BACKUP_CHECK_S)
+
+
 def snapshot_once() -> list[dict]:
     """Write a snapshot of each project that has something new, into BELT_SNAPSHOT_DIR."""
     from pathlib import Path
@@ -140,10 +162,13 @@ async def lifespan(_: FastAPI):
     batches = asyncio.create_task(_batch_loop())
     snapshots = asyncio.create_task(_snapshot_loop()) if os.environ.get(
         "BELT_SNAPSHOT_DIR") else None  # fmt: skip
+    backups = asyncio.create_task(_backup_loop()) if captures.destination() else None
     yield
     batches.cancel()
     if snapshots:
         snapshots.cancel()
+    if backups:
+        backups.cancel()
     if task:
         task.cancel()
 

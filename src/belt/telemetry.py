@@ -88,11 +88,20 @@ def _standing(_: CallbackOptions) -> Iterator[Observation]:
                 "(SELECT count(*) FROM run WHERE state = 'submitted')"
             ).fetchone()
             owed = outbox.waiting(conn)
+            # Capture files closed more than a day ago that exist in one place only.
+            alone = conn.execute(
+                "SELECT count(*) FROM artifact a JOIN artifact_location loc "
+                "ON loc.artifact_id = a.id AND loc.uri LIKE 'capture://%%' "
+                "WHERE a.created_at < now() - interval '1 day' AND NOT EXISTS (SELECT 1 "
+                "FROM artifact_location b WHERE b.artifact_id = a.id AND b.uri LIKE 'backup:%%' "
+                "AND b.verified_at IS NOT NULL AND b.gone_at IS NULL)"
+            ).fetchone()[0]
         yield Observation(1, {"what": "database_reachable"})
         yield Observation(pending, {"what": "approvals_pending"})
         yield Observation(paused, {"what": "lots_paused"})
         yield Observation(out, {"what": "batches_out"})
         yield Observation(owed, {"what": "undelivered"})
+        yield Observation(alone, {"what": "captures_uncopied"})
     except Exception:  # noqa: BLE001 (a metric callback must not raise)
         yield Observation(0, {"what": "database_reachable"})
 
@@ -124,6 +133,11 @@ for _name, _what, _text in (
         "belt.undelivered",
         "undelivered",
         "Notices, card updates and questions the approval bot has not yet been given",
+    ),
+    (
+        "belt.captures.uncopied",
+        "captures_uncopied",
+        "Capture files over a day old that exist in one place only",
     ),
 ):
     meter.create_observable_gauge(_name, callbacks=[_one(_what)], description=_text)
