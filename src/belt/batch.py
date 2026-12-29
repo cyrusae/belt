@@ -20,7 +20,7 @@ import json
 import logging
 import math
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from belt.outside import OutsideError, fetch_json
@@ -34,6 +34,19 @@ PAGE = 100
 MAX_PAGE_BYTES = 200_000_000
 NOT_FOUND_TRIES = 6  # a batch can 404 for a moment right after it is submitted
 POLL_FAILURES = 20  # in a row, before belt stops asking and leaves the batch for later
+
+
+LIST_PAGES = 20  # of 100 batches each, when looking for a lost one
+# How far either side of the moment the money was set aside a lost batch may have been
+# created: the submit call can take a while, and clocks differ.
+BEFORE_S, AFTER_S = 300, 3600
+
+
+def _cid(run_id: int, request_id: int) -> str:
+    """A request's id inside a batch. The run is in it because every belt on one
+    OpenRouter workspace numbers its requests from 1, and a batch that is found by looking
+    has to be told from another belt's."""
+    return f"b{run_id}-r{request_id}"
 
 
 class _Later(Exception):
@@ -76,6 +89,7 @@ def carry_out(conn, run_id: int, lot_id: int, s, ctx: dict, todo: dict[int, _Wor
         for part in parts:
             if not part.get("collected"):
                 _collect(conn, run_id, s, ctx, base, headers, part, parts, todo)
+        _look_for_lost(conn, run_id, s, ctx, base, headers, parts, todo)
     except _Later as why:
         conn.execute("UPDATE run SET note = %s WHERE id = %s", (str(why)[:500], run_id))
         conn.commit()
@@ -119,7 +133,7 @@ def _submit(conn, run_id, s, ctx, base, headers, works: list[_Work], parts: list
             body["provider"] = pin  # stated once for the batch; must come before `requests`
         for key in ("model", "usage"):
             item.pop(key, None)
-        requests.append({"custom_id": f"r{work.request_id}", "body": item})
+        requests.append({"custom_id": _cid(run_id, work.request_id), "body": item})
     body["completion_window"] = s.batch_window
     body["requests"] = requests
     delay = s.backoff_s
@@ -153,21 +167,118 @@ def _submit(conn, run_id, s, ctx, base, headers, works: list[_Work], parts: list
             return None
         parts.append({"id": batch_id, "requests": [w.request_id for w in works],
                       "submitted_at": started.isoformat(), "status": answer.get("status"),
-                      "collected": False})  # fmt: skip
+                      "collected": False, "ids": 2})  # fmt: skip
         _save(conn, run_id, parts)  # at once, so a restart finds it
         return None
     return None
 
 
 def _unknown(conn, run_id, works, key, why: str, started) -> None:
-    """A submit with no usable answer may have created a batch belt cannot find. Record
-    each request as failed at its worst-case cost."""
-    for work in works:
-        work.tries.append(_clean({
-            "status": "error", "flags": ["batch_submit_unknown"], "attempt": 1, "raw": None,
-            "error": f"batch submit: {why}", "cost_usd": work.worst,
-            "cost_source": "assumed worst case: answer unusable",
-            "started_at": started, "ended_at": datetime.now(UTC)}, key))  # fmt: skip
+    """A submit with no usable answer may have created a batch belt has no id for. The
+    requests stay in flight, with their money set aside, and the batch is looked for
+    (`_look_for_lost`) before anything is written off."""
+    conn.execute(
+        "UPDATE run SET state = 'submitted', legacy = legacy || jsonb_build_object("
+        "'lost_since', COALESCE(legacy->>'lost_since', %s), 'lost_why', %s::text) WHERE id = %s",
+        (started.isoformat(), _clean(why, key)[:300], run_id),
+    )
+    conn.commit()
+
+
+def _listed(s, base, headers, after: datetime, before: datetime) -> list[dict]:
+    """The workspace's batches created in a window, newest first. Raises OutsideError."""
+    found, cursor = [], None
+    for _ in range(LIST_PAGES):
+        url = (f"{base}/batches?limit={PAGE}&created_after={int(after.timestamp())}"
+               f"&created_before={int(before.timestamp()) + 1}")  # fmt: skip
+        if cursor:
+            url += f"&after={cursor}"
+        page = fetch_json("GET", url, deadline_s=s.batch_http_s, headers=headers,
+                          max_bytes=MAX_PAGE_BYTES)  # fmt: skip
+        items = page.get("data")
+        if not isinstance(items, list):
+            raise OutsideError("answered with no list of batches")
+        found += [b for b in items if isinstance(b, dict) and isinstance(b.get("id"), str)]
+        cursor = page.get("last_id")
+        if not page.get("has_more") or not isinstance(cursor, str) or not items:
+            break
+    return found
+
+
+def _look_for_lost(conn, run_id, s, ctx, base, headers, parts, todo) -> None:
+    """Requests still in flight that no known batch covers may be in a batch belt has no
+    id for: the submit never answered, or belt was stopped before it kept the id. Look
+    for it in the provider's list. A batch is taken on only once it has ended and every
+    request in its results carries this run's id, so another belt's batch, or a guess, is
+    never adopted. Until the wait runs out the money stays set aside and nothing is sent
+    again; after it, what is still missing is counted at its worst case.
+
+    Raises _Later while there is still something to wait for."""
+    covered = {r for p in parts for r in p["requests"]}
+    rows = conn.execute(
+        "SELECT request_id, worst_usd, set_aside_at FROM in_flight WHERE run_id = %s", (run_id,)
+    ).fetchall()
+    lost = {r[0]: r for r in rows if r[0] not in covered}
+    if not lost:
+        return
+    legacy = conn.execute("SELECT legacy FROM run WHERE id = %s", (run_id,)).fetchone()[0]
+    since = datetime.fromisoformat(legacy.get("lost_since") or datetime.now(UTC).isoformat())
+    mine = {_cid(run_id, request_id): request_id for request_id in lost}
+    moments = [r[2] for r in lost.values()]
+    problem, pending = None, 0
+    try:
+        listed = _listed(s, base, headers, min(moments) - timedelta(seconds=BEFORE_S),
+                         max(moments) + timedelta(seconds=AFTER_S))  # fmt: skip
+    except OutsideError as error:
+        listed, problem = [], f"the provider's list of batches {error}"
+    for found in listed:
+        counts = found.get("request_counts") if isinstance(found.get("request_counts"), dict) else {}
+        if found.get("model") != ctx["setup"]["route_model_id"] \
+                or (type(counts.get("total")) is int and counts["total"] > len(mine)) \
+                or conn.execute("SELECT 1 FROM run WHERE %s = ANY(provider_batch_ids)",
+                                (found["id"],)).fetchone():  # fmt: skip
+            continue
+        if found.get("status") not in FINAL:
+            pending += 1  # could be it; its requests' ids show only in its results
+            continue
+        try:
+            ids = set(_results(s, base, headers, {"id": found["id"], "status": found["status"]}))
+        except _Later as why:
+            problem = str(why)
+            continue
+        if not ids or not ids <= set(mine):
+            continue  # another belt's, or nothing to tell by
+        created = found.get("created_at")
+        parts.append({
+            "id": found["id"], "requests": sorted(mine.pop(i) for i in ids), "ids": 2,
+            "submitted_at": (datetime.fromtimestamp(created, UTC) if type(created) is int
+                             else since).isoformat(),
+            "status": found["status"], "collected": False, "found_by_looking": True})  # fmt: skip
+        _save(conn, run_id, parts)
+        log.info("run %s: found its lost batch %s", run_id, found["id"])
+        _collect(conn, run_id, s, ctx, base, headers, parts[-1], parts, todo)
+    if not mine:
+        return
+    waited = (datetime.now(UTC) - since).total_seconds()
+    if waited < s.lost_wait_s:
+        until = since + timedelta(seconds=s.lost_wait_s)
+        raise _Later(
+            f"{len(mine)} request(s) may be in a batch belt has no id for. belt is looking for "
+            f"it and will not send them again; if it is not found by {until:%Y-%m-%d %H:%M} UTC "
+            "they are counted at their worst case."
+            + (f" {pending} batch(es) still running could be it." if pending else "")
+            + (f" Last look: {problem}." if problem else ""))  # fmt: skip
+    now = datetime.now(UTC)
+    for request_id in mine.values():
+        work = todo.get(request_id) or _Work(request_id, {}, None, [], Decimal(0))
+        work.worst = lost[request_id][1]
+        work.tries = [_clean({
+            "status": "error", "flags": ["batch_lost"], "attempt": 1, "raw": None,
+            "error": "the batch this was in could not be found at the provider; it may have "
+                     f"been carried out ({legacy.get('lost_why') or 'no id was kept'})",
+            "cost_usd": work.worst,
+            "cost_source": "assumed worst case: batch not found",
+            "started_at": lost[request_id][2], "ended_at": now}, ctx["key"])]  # fmt: skip
         _record(conn, run_id, work, "batch")
 
 
@@ -241,7 +352,8 @@ def _collect(conn, run_id, s, ctx, base, headers, part, parts, todo) -> None:
     started = datetime.fromisoformat(part["submitted_at"])
     tries: dict[int, dict] = {}
     for request_id in part["requests"]:
-        item = results.get(f"r{request_id}")
+        # Batches submitted before the run was part of the id used "r<request>".
+        item = results.get(_cid(run_id, request_id) if part.get("ids") == 2 else f"r{request_id}")
         if item is None:
             tries[request_id] = {"status": "error", "flags": ["no_batch_result"], "raw": None,
                                  "error": f"the batch ended {part['status']} with no result "
