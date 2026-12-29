@@ -12,7 +12,9 @@ SQLite, and a reader of a paper needs no belt at all.
 Left out always: belt's clients and their token hashes, taps, and what belt still owes
 the approval channel. Left out unless `private=True`: who approved and where (Discord
 ids and names), who asked, provider account names and key fingerprints. Left out unless
-`with_raw=True`: the provider's whole raw answer, which is most of the bytes.
+`with_raw=True`: the provider's whole raw answer, which is most of the bytes. Left out
+unless `with_captures=True`: log probabilities and token ids, which can be far larger
+still; those kept in files are never copied, only pointed to.
 
 Money is stored as plain numbers here. The exact amounts are in Postgres.
 """
@@ -192,7 +194,8 @@ def info(path: Path) -> dict | None:
 
 
 def take(conn: psycopg.Connection, project: str, out_dir: Path, *, private: bool = False,
-         with_raw: bool = False, stamp: bool = False, only_if_changed: bool = False,
+         with_raw: bool = False, with_captures: bool = False, stamp: bool = False,
+         only_if_changed: bool = False,
          now: datetime | None = None) -> dict:  # fmt: skip
     """Write `<out_dir>/<project>.sqlite`. Everything is read in one transaction, so the
     file is the project at one moment. The file appears whole or not at all."""
@@ -207,7 +210,7 @@ def take(conn: psycopg.Connection, project: str, out_dir: Path, *, private: bool
             raise NoSuchProject(f"There is no project {project!r}.")
         project_id = row[0]
         mark = fingerprint(conn, project_id)
-        said = {"private": private, "with_raw": with_raw}
+        said = {"private": private, "with_raw": with_raw, "with_captures": with_captures}
         if only_if_changed and final.exists():
             old = info(final) or {}
             if old.get("fingerprint") == mark and old.get("options") == json.dumps(said):
@@ -233,7 +236,7 @@ def take(conn: psycopg.Connection, project: str, out_dir: Path, *, private: bool
             counts = {}
             for table, name, where, about in TABLES:
                 counts[name] = _copy(conn, lite, table, name, where, types[table], project_id,
-                                     private, with_raw)  # fmt: skip
+                                     private, with_raw, with_captures)  # fmt: skip
                 lite.execute("INSERT INTO snapshot_table VALUES (?, 'table', ?, ?)",
                              (name, counts[name], about))  # fmt: skip
             for name, (about, select) in VIEWS.items():
@@ -248,7 +251,8 @@ def take(conn: psycopg.Connection, project: str, out_dir: Path, *, private: bool
                          "each table is.",
                 "left_out": "clients, taps, owed notices"
                             + ("" if private else "; who approved and where; accounts and keys")
-                            + ("" if with_raw else "; providers' raw answers"),
+                            + ("" if with_raw else "; providers' raw answers")
+                            + ("" if with_captures else "; log probabilities and token ids"),
             }  # fmt: skip
             lite.executemany("INSERT INTO snapshot_info VALUES (?, ?)", facts.items())
             lite.commit()
@@ -269,8 +273,10 @@ def take(conn: psycopg.Connection, project: str, out_dir: Path, *, private: bool
 
 
 def _copy(conn, lite, table: str, name: str, where: str, columns: list, project_id: int,
-          private: bool, with_raw: bool) -> int:  # fmt: skip
-    hidden = set() if private else PERSONAL.get(table, set())
+          private: bool, with_raw: bool, with_captures: bool = False) -> int:  # fmt: skip
+    hidden = set() if private else set(PERSONAL.get(table, set()))
+    if table == "response" and not with_captures:
+        hidden |= {"logprobs", "token_ids"}
     keep = [(c, t) for c, t in columns if c not in hidden]
     select = [f'"{c}"' for c, _ in keep]
     made = [f'"{c}" {_affinity(t)}' for c, t in keep]
@@ -318,9 +324,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="keep who approved and where, accounts and key fingerprints")  # fmt: skip
     parser.add_argument("--with-raw", action="store_true",
                         help="keep each provider's whole raw answer (much larger)")  # fmt: skip
+    parser.add_argument("--with-captures", action="store_true",
+                        help="keep log probabilities and token ids held in the database")  # fmt: skip
     parser.add_argument("--stamp", action="store_true", help="also write a dated copy")
     args = parser.parse_args(argv)
-    options = {"private": args.private, "with_raw": args.with_raw}
+    options = {"private": args.private, "with_raw": args.with_raw,
+               "with_captures": args.with_captures}  # fmt: skip
     with db.connect() as conn:
         try:
             done = (take_all(conn, args.out, **options) if args.project == "all"

@@ -35,7 +35,17 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import checkpoints, db, endpoints, outbox, prices, providers, routes, telemetry
+from belt import (
+    captures,
+    checkpoints,
+    db,
+    endpoints,
+    outbox,
+    prices,
+    providers,
+    routes,
+    telemetry,
+)
 from belt.approvals import NotAllowed, deliver_owed, start_refusal
 from belt.bot import Bot
 from belt.outside import OutsideError, fetch_json
@@ -72,6 +82,7 @@ class _Work:
     lot_item_ids: list[int]
     worst: Decimal
     tokens: int = 0  # the output limit, for a lot bounded by tokens and not by money
+    nbytes: int = 0  # the most its log probabilities and token ids could take, if kept
     tries: list[dict] = field(default_factory=list)
 
 
@@ -155,6 +166,7 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     take the last of the ceiling."""
     amount = sum((w.worst for w in works), Decimal(0))
     tokens = sum(w.tokens for w in works)
+    nbytes = sum(w.nbytes for w in works)
     each = works[0].tokens
     status, ceiling = conn.execute(
         "SELECT status, ceiling_usd FROM plan WHERE id = %s FOR UPDATE", (plan_id,)
@@ -162,8 +174,8 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     if status != "approved":
         conn.rollback()
         return f"plan_{status}"
-    allocation, lot_state, request_limit, token_limit = conn.execute(
-        "SELECT allocation_usd, state, request_limit, token_limit FROM plan_lot "
+    allocation, lot_state, request_limit, token_limit, storage_limit = conn.execute(
+        "SELECT allocation_usd, state, request_limit, token_limit, storage_limit FROM plan_lot "
         "WHERE plan_id = %s AND lot_id = %s",
         (plan_id, lot_id),
     ).fetchone()
@@ -206,13 +218,24 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
                 or used_requests + (flying // each if each else 0) + len(works) > request_limit:  # fmt: skip
             conn.rollback()
             return "stopped_limit"
+    if storage_limit is not None and nbytes:
+        # Room for log probabilities and token ids, approved in bytes.
+        taken = conn.execute(
+            "SELECT COALESCE(sum(stored_bytes + reserved_bytes), 0) FROM run "
+            "WHERE plan_id = %s AND lot_id = %s", (plan_id, lot_id)).fetchone()[0]  # fmt: skip
+        if taken + nbytes > storage_limit:
+            conn.rollback()
+            return "stopped_storage"
     conn.execute(
-        "UPDATE run SET reserved_usd = reserved_usd + %s, reserved_tokens = reserved_tokens + %s "
-        "WHERE id = %s", (amount, tokens if token_limit is not None else 0, run_id))  # fmt: skip
+        "UPDATE run SET reserved_usd = reserved_usd + %s, reserved_tokens = reserved_tokens + %s, "
+        "reserved_bytes = reserved_bytes + %s WHERE id = %s",
+        (amount, tokens if token_limit is not None else 0,
+         nbytes if storage_limit is not None else 0, run_id))  # fmt: skip
     conn.cursor().executemany(
-        "INSERT INTO in_flight (run_id, request_id, worst_usd, tokens) VALUES (%s, %s, %s, %s)",
-        [(run_id, w.request_id, w.worst, w.tokens if token_limit is not None else 0)
-         for w in works],
+        "INSERT INTO in_flight (run_id, request_id, worst_usd, tokens, nbytes) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        [(run_id, w.request_id, w.worst, w.tokens if token_limit is not None else 0,
+          w.nbytes if storage_limit is not None else 0) for w in works],
     )  # fmt: skip
     conn.commit()
     return None
@@ -223,15 +246,17 @@ def _landed(conn: psycopg.Connection, run_id: int, works: list[_Work]) -> None:
     commit, so that it happens together with whatever is stored about them."""
     rows = dict(conn.execute(
         "DELETE FROM in_flight WHERE run_id = %s AND request_id = ANY(%s) "
-        "RETURNING request_id, ARRAY[worst_usd, tokens]",
+        "RETURNING request_id, ARRAY[worst_usd, tokens, nbytes]",
         (run_id, [w.request_id for w in works]),
     ).fetchall())  # fmt: skip
     # A batch submitted before belt kept these rows has none: go by what is known now.
-    held = [rows.get(w.request_id, (w.worst, w.tokens)) for w in works]
+    held = [rows.get(w.request_id, (w.worst, w.tokens, w.nbytes)) for w in works]
     conn.execute(
         "UPDATE run SET reserved_usd = GREATEST(reserved_usd - %s, 0), "
-        "reserved_tokens = GREATEST(reserved_tokens - %s, 0) WHERE id = %s",
-        (sum(h[0] for h in held), int(sum(h[1] for h in held)), run_id),
+        "reserved_tokens = GREATEST(reserved_tokens - %s, 0), "
+        "reserved_bytes = GREATEST(reserved_bytes - %s, 0) WHERE id = %s",
+        (sum(h[0] for h in held), int(sum(h[1] for h in held)),
+         int(sum(h[2] for h in held)), run_id),
     )
 
 
@@ -254,7 +279,9 @@ def _write_off(conn: psycopg.Connection, run_id: int) -> int:
         "SET outcome = EXCLUDED.outcome, response_id = EXCLUDED.response_id), "
         "freed AS (UPDATE run SET "
         "reserved_usd = GREATEST(reserved_usd - (SELECT COALESCE(sum(worst_usd), 0) FROM lost), 0), "
-        "reserved_tokens = GREATEST(reserved_tokens - (SELECT COALESCE(sum(tokens), 0) FROM lost), 0) "
+        "reserved_tokens = GREATEST(reserved_tokens - (SELECT COALESCE(sum(tokens), 0) FROM lost), 0), "
+        # A lost answer brought nothing back, so the room held for its captures is free.
+        "reserved_bytes = GREATEST(reserved_bytes - (SELECT COALESCE(sum(nbytes), 0) FROM lost), 0) "
         "WHERE id = %(run)s) SELECT count(*) FROM lost",
         {"run": run_id},
     ).fetchone()[0]
@@ -297,13 +324,19 @@ def _without_captured(raw, t: dict):
 
 
 def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "sync",
-            provider: str = openrouter.NAME) -> bool:  # fmt: skip
-    """Store every try, release the money set aside, and say whether the request is answered."""
-    response_id = None
+            provider: str = openrouter.NAME, writer: captures.Writer | None = None) -> bool:  # fmt: skip
+    """Store every try, release the money set aside, and say whether the request is answered.
+    Log probabilities and token ids go to `writer`'s files if there is one, else into the
+    response's own columns; either way in the compact layout."""
+    response_id, stored = None, 0
     for t in work.tries:
         extra = {"flags": t["flags"]}
-        if t.get("prompt_token_ids"):
-            extra["prompt_token_ids"] = t["prompt_token_ids"]
+        logprobs = captures.compact(t["logprobs"]) if t.get("logprobs") else None
+        token_ids, prompt_ids = t.get("token_ids") or None, t.get("prompt_token_ids") or None
+        captured = logprobs is not None or token_ids is not None or prompt_ids is not None
+        stored += captures.size_of(logprobs, token_ids, prompt_ids) if captured else 0
+        if prompt_ids and writer is None:
+            extra["prompt_token_ids"] = prompt_ids
         if t.get("raw") is not None:
             extra["raw"] = _without_captured(t["raw"], t)
         response_id = conn.execute(
@@ -318,9 +351,13 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
              None if t["cost_usd"] is None else float(t["cost_usd"]), t.get("cost_source"),
              t.get("served_by"), t.get("served_model"), t.get("service_tier"), t["started_at"],
              t["ended_at"], t["attempt"], json.dumps(extra, ensure_ascii=False),
-             None if not t.get("logprobs") else json.dumps(t["logprobs"], ensure_ascii=False),
-             t.get("token_ids") or None),
+             None if logprobs is None or writer else json.dumps(logprobs, ensure_ascii=False),
+             None if writer else token_ids),
         ).fetchone()[0]  # fmt: skip
+        if captured and writer is not None:
+            pointer = writer.write(response_id, work.request_id, logprobs, token_ids, prompt_ids)
+            conn.execute("UPDATE response SET extra = jsonb_set(extra, '{captured}', %s::jsonb) "
+                         "WHERE id = %s", (json.dumps(pointer), response_id))  # fmt: skip
         telemetry.tried(provider, mode, t["status"], t["cost_usd"])
     ok = bool(work.tries) and work.tries[-1]["status"] == "ok"
     for lot_item_id in work.lot_item_ids:
@@ -331,6 +368,9 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
             (run_id, lot_item_id, "ok" if ok else "error", response_id),
         )
     _landed(conn, run_id, [work])
+    if stored:  # what its log probabilities and token ids really took
+        conn.execute("UPDATE run SET stored_bytes = stored_bytes + %s WHERE id = %s",
+                     (stored, run_id))  # fmt: skip
     conn.commit()
     return ok
 
@@ -342,6 +382,9 @@ STOPPED = {
     "stopped_limit": "The next request could pass this lot's limit of requests or output "
                      "tokens. Sending it needs a superseding plan with a larger limit, and "
                      "approval.",
+    "stopped_storage": "The next answer's log probabilities or token ids could pass the room "
+                       "this lot was approved to take. Sending it needs a superseding plan "
+                       "with a larger storage limit, and approval.",
     "plan_paused": "The plan was paused. Requests already sent were allowed to finish.",
     "plan_cancelled": "The plan was cancelled. Requests already sent were allowed to finish.",
     "submit_refused": "The provider refused the batch. Nothing was sent.",
@@ -574,7 +617,8 @@ def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) ->
                         "error": f"belt failed reading the answer: {type(crash).__name__}",
                         "cost_usd": work.worst, "started_at": now, "ended_at": now,
                         "cost_source": "assumed worst case: answer unusable"})  # fmt: skip
-                if _record(conn, run_id, work, ctx["mode"], ctx["setup"]["api_provider"]):
+                if _record(conn, run_id, work, ctx["mode"], ctx["setup"]["api_provider"],
+                           ctx.get("writer")):  # fmt: skip
                     failures_in_a_row = 0
                 else:
                     failures_in_a_row += 1
@@ -594,6 +638,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
     ).fetchall()
     todo: dict[int, _Work] = {}
     cached = 0
+    via = providers.get(ctx["setup"]["api_provider"])
     for lot_item_id, request_id, body, seed, answered_by in project_wide:
         if answered_by is not None:
             conn.execute(
@@ -605,12 +650,26 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
         elif request_id in todo:
             todo[request_id].lot_item_ids.append(lot_item_id)
         else:
-            worst = (providers.get(ctx["setup"]["api_provider"]).worst_cost(
+            worst = (via.worst_cost(
                 price, body, ctx["limit"], ctx["setup"]["route_model_id"])
                 if price else Decimal(0))  # fmt: skip
-            todo[request_id] = _Work(request_id, body, seed, [lot_item_id], worst,
-                                     ctx["limit"] if ctx.get("own") else 0)  # fmt: skip
+            todo[request_id] = _Work(
+                request_id, body, seed, [lot_item_id], worst,
+                ctx["limit"] if ctx.get("own") else 0,
+                captures.per_request(ctx["lot_params"], ctx["limit"],
+                                     via.input_tokens_at_most(body)))  # fmt: skip
     conn.commit()
+    # Where this lot's log probabilities and token ids go, as its plan says.
+    store, project, project_id = conn.execute(
+        "SELECT pl.capture_store, j.slug, j.id FROM plan_lot pl JOIN plan p ON p.id = pl.plan_id "
+        "JOIN project j ON j.id = p.project_id WHERE pl.plan_id = %s AND pl.lot_id = %s",
+        (plan_id, lot_id)).fetchone()  # fmt: skip
+    if store == "files" and todo and ctx["mode"] == "sync":
+        root = captures.directory()
+        if root is None:
+            raise NotAllowed("This lot's plan keeps its captures in files, and "
+                             "BELT_CAPTURE_DIR is not set where belt runs.")  # fmt: skip
+        ctx["writer"] = captures.Writer(conn, run_id, lot_id, project, project_id, root)
 
     if ctx["mode"] == "batch":
         from belt import batch
@@ -626,7 +685,15 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
                           "batch id for them, so they are recorded at their worst case.")  # fmt: skip
         failures_in_a_row, last_error = 0, None
     else:
-        stop, sent, failures_in_a_row, last_error = _sync(conn, run_id, lot_id, s, ctx, todo)
+        try:
+            stop, sent, failures_in_a_row, last_error = _sync(conn, run_id, lot_id, s, ctx, todo)
+        finally:
+            if ctx.get("writer"):
+                try:  # close the capture file and record it with its hash
+                    ctx["writer"].close()
+                except Exception:  # left on disk; `belt.captures register` picks it up
+                    conn.rollback()
+                    log.exception("could not register the capture file of run %s", run_id)
         batch_note = None
 
     counts = dict(conn.execute(
@@ -647,7 +714,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
         note = batch_note
     conn.execute(
         "UPDATE run SET state = %s, status = %s, ended_at = now(), cost_usd = %s, "
-        "reserved_usd = 0, reserved_tokens = 0, note = %s WHERE id = %s",
+        "reserved_usd = 0, reserved_tokens = 0, reserved_bytes = 0, note = %s WHERE id = %s",
         (stop or "finished", "completed" if complete else "incomplete", float(cost), note, run_id),
     )
     advisory = None
@@ -677,7 +744,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
     if stop == "paused_failures":
         # The lot stops and a person is asked. The rest of the plan carries on.
         checkpoints.stop_and_ask(conn, bot, plan_id, lot_id, "failures", note, facts)
-    elif stop in ("stopped_allocation", "stopped_ceiling", "stopped_limit"):
+    elif stop in ("stopped_allocation", "stopped_ceiling", "stopped_limit", "stopped_storage"):
         _tell(conn, bot, summary, facts)
     if sealed and ctx["hold_after"]:
         held = (f"Lot {slug} sealed with all {len(project_wide):,} items answered. "

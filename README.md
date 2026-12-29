@@ -27,6 +27,13 @@ What exists:
     - Before each run belt asks the server what model it has loaded and which vLLM version it runs, keeps the answer with the run, and sends nothing if either differs from the setup.
     - There is no price per request, so a plan bounds such a lot by `request_limit` and `token_limit` (output tokens) in place of dollars; left out, they cover the whole lot. The endpoint's hourly rate is shown on the card as advice, and the time a run took at that rate is kept with the run, apart from money spent.
     - The server has to be reachable from where belt runs. A Kaggle notebook has no address of its own and needs a tunnel. A lot may ask for `logprobs`, `top_logprobs` (up to 20) and `return_token_ids` in its params; belt stores the log probabilities and the output token ids in columns of their own on the response and the prompt's token ids beside it, and flags a response that was asked for them and did not get them. OpenRouter lots may ask for `logprobs` and `top_logprobs` too, where the route gives them.
+- **Room for log probabilities is approved like money** (`src/belt/captures.py`). With 20 alternatives per token, what is stored for an answer is hundreds of times the answer itself, so:
+    - Alternatives are off unless asked for: `logprobs` alone keeps each chosen token's value.
+    - They are kept in a compact layout, about a third the size of what the provider sends, and read back exactly as sent (`GET /responses/{id}/captures`).
+    - A plan shows the most they could take ("Stored captures: up to 1.2 GB in the database") and carries a limit in bytes per lot, `storage_limit_bytes`, which the runner holds to. Left out, the limit is the lot's worst case; above 5 GB (`BELT_CAPTURE_ASK_ABOVE_BYTES`) it must be given.
+    - A plan that could fill more than half of the free space is refused. For the database, belt has to be told the volume's size (`BELT_DB_VOLUME_BYTES`); without it this check is skipped.
+    - `"store_captures": "files"` on a lot keeps them out of the database: compressed files under `BELT_CAPTURE_DIR`, one line per response, a new file every gigabyte, each registered as an artifact of the lot with its hash. The response keeps a pointer to its file and line. Sync lots only so far.
+    - Snapshots leave them out unless `--with-captures` is given, and never copy the ones kept in files.
 - **Flex sending.** A plan can send a lot on OpenRouter's cheaper tier. belt flags any answer not served on it and never changes tier by itself.
 - **Batch sending** (`src/belt/batch.py`) through OpenRouter's Batch API. All the money is set aside before the batch is submitted, the batch id is stored at once, and the provider's one cost for the batch is shared across the answers by token count. A batch already submitted cannot be recalled: pausing or cancelling stops nothing at the provider. If belt restarts while a batch is out, it picks the batch up again within five minutes.
 - **Being killed mid-run.** belt writes down which requests are out before it sends them. If it is killed, those requests are recorded as lost answers at their worst-case cost (flag `belt_stopped`), so the money keeps counting against the lot's allocation and the plan's ceiling. Running the lot again sends them again only if there is still room for them.
@@ -68,6 +75,7 @@ The design lives in Notion under Homelab, "belt: design notes".
 | `GET /plans/{id}`, `GET /approvals` | Where things stand |
 | `GET /lots/{id}/may-start` | Whether a run may send now, and why not |
 | `POST /lots/{id}/run`, `GET /runs/{id}` | Start a run; follow it |
+| `GET /responses/{id}/captures` | One response's log probabilities and token ids, from the database or its capture file |
 | `POST /lots/{id}/ask-again` | Re-post a pause question that could not be posted |
 | `GET /projects/{slug}/orders`, `/spend` | Find lots; what was spent |
 | `GET /lots/{id}`, `/stats`, `/answers`, `/repeats` | Look at a lot |
@@ -172,6 +180,9 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 | `OPENROUTER_API_KEY` | The runner's key. Give it a low credit limit on OpenRouter's side |
 | `BELT_SNAPSHOT_DIR` | Where the service writes each project's SQLite snapshot. Unset: no scheduled snapshots |
 | `BELT_SNAPSHOT_EVERY_MIN` | Minutes between snapshot passes. Default 1440 (a day) |
+| `BELT_CAPTURE_DIR` | Where log probabilities and token ids go for lots whose plan keeps them in files. Unset: only the database can be chosen |
+| `BELT_DB_VOLUME_BYTES` | The size of the database's volume, so belt can refuse a plan whose captures would not fit. Unset: that check is skipped |
+| `BELT_CAPTURE_ASK_ABOVE_BYTES` | Above this many bytes of captures a plan must state a storage limit. Default 5,000,000,000 |
 | `VLLM_API_KEY` | The key your own vLLM servers expect, if you start them with one. An endpoint names the variable its key is in, so there can be several |
 | `ANTHROPIC_API_KEY` | The runner's key for lots sent to Anthropic directly. Give its workspace a spend limit |
 
