@@ -945,7 +945,8 @@ def outstanding(conn: psycopg.Connection, plan_id: int) -> dict:
     still finish and be billed. The money set aside for them is their worst case."""
     in_flight, batches, set_aside = conn.execute(
         "SELECT count(*) FILTER (WHERE state = 'running'), "
-        "count(*) FILTER (WHERE state = 'submitted'), COALESCE(sum(reserved_usd), 0) "
+        "count(*) FILTER (WHERE state = 'submitted'), "
+        "COALESCE(sum(reserved_usd), 0)::numeric(14, 6) "
         "FROM run WHERE plan_id = %s AND state IN ('running', 'submitted')",
         (plan_id,),
     ).fetchone()

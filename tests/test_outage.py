@@ -190,7 +190,7 @@ def test_a_restart_loses_nothing_owed_and_resumes_nothing_stopped(conn, bot):  #
         assert runner.sweep_dead(restarted) == 1
         assert restarted.execute(
             "SELECT lot_id, state, reserved_usd FROM run ORDER BY id").fetchall() == [
-            (lot_id, "interrupted", 0), (busy, "running", 0.25)]  # fmt: skip
+            (lot_id, "interrupted", 0.5), (busy, "running", 0.25)]  # fmt: skip
         assert outbox.waiting(restarted) == 2  # what was owed is still owed
         bot.down = False
         approvals.deliver_owed(restarted, bot)

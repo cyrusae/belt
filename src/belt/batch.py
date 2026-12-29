@@ -10,7 +10,8 @@ What is different from sending one request at a time:
 - The provider reports one cost for the whole batch. belt shares it out across the
   answers by token count and labels each share `batch_apportioned`.
 - If the submit gets no usable answer, belt cannot know whether a batch exists. Every
-  request in it is recorded as an error at its worst-case cost.
+  request in it is recorded as an error at its worst-case cost. The same goes for a batch
+  belt was killed in the middle of submitting, whose id it never got to keep.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from decimal import Decimal
 
 from belt.outside import OutsideError, fetch_json
 from belt.providers import openrouter
-from belt.runner import _clean, _record, _reserve, _Work
+from belt.runner import _clean, _landed, _record, _reserve, _Work
 
 log = logging.getLogger(__name__)
 
@@ -86,15 +87,14 @@ def _set_aside(conn, run_id, plan_id, lot_id, pending: list[_Work]) -> tuple[lis
     """Set aside the worst case for as many requests as fit, all at once if possible."""
     if not pending:
         return [], None
-    total = sum((w.worst for w in pending), Decimal(0))
-    stop = _reserve(conn, run_id, plan_id, lot_id, total)
+    stop = _reserve(conn, run_id, plan_id, lot_id, pending)
     if stop is None:
         return pending, None
     if stop.startswith(("plan_", "lot_")):
         return [], stop
     chosen = []
     for work in pending:
-        stop = _reserve(conn, run_id, plan_id, lot_id, work.worst)
+        stop = _reserve(conn, run_id, plan_id, lot_id, [work])
         if stop:
             break
         chosen.append(work)
@@ -102,9 +102,7 @@ def _set_aside(conn, run_id, plan_id, lot_id, pending: list[_Work]) -> tuple[lis
 
 
 def _release(conn, run_id: int, works: list[_Work]) -> None:
-    amount = sum((w.worst for w in works), Decimal(0))
-    conn.execute("UPDATE run SET reserved_usd = GREATEST(reserved_usd - %s, 0) WHERE id = %s",
-                 (amount, run_id))  # fmt: skip
+    _landed(conn, run_id, works)
     conn.commit()
 
 
@@ -133,8 +131,11 @@ def _submit(conn, run_id, s, ctx, base, headers, works: list[_Work], parts: list
         except OutsideError as error:
             if error.status == 413 and len(works) > 1:
                 mid = len(works) // 2
-                return (_submit(conn, run_id, s, ctx, base, headers, works[:mid], parts)
-                        or _submit(conn, run_id, s, ctx, base, headers, works[mid:], parts))  # fmt: skip
+                refused = _submit(conn, run_id, s, ctx, base, headers, works[:mid], parts)
+                if refused:
+                    _release(conn, run_id, works[mid:])  # never submitted
+                    return refused
+                return _submit(conn, run_id, s, ctx, base, headers, works[mid:], parts)
             if error.status == 429 and attempt < ctx["delivery"]["retries"]:
                 time.sleep(min(delay, 30))
                 delay *= 2
@@ -280,8 +281,13 @@ def _collect(conn, run_id, s, ctx, base, headers, part, parts, todo) -> None:
             first = tries[part["requests"][0]]
             first.update(cost_usd=total, cost_source="batch_apportioned")
 
+    # What was set aside for each when it was submitted; the price may have changed since.
+    held = dict(conn.execute(
+        "SELECT request_id, worst_usd FROM in_flight WHERE run_id = %s", (run_id,)
+    ).fetchall())  # fmt: skip
     for request_id, t in tries.items():
         work = todo.get(request_id) or _Work(request_id, {}, None, [], Decimal(0))
+        work.worst = held.get(request_id, work.worst)
         if total is None and t["cost_usd"] is None:
             # No batch figure and no way to work one out for this request.
             t.update(cost_usd=work.worst, cost_source="assumed worst case: no usage")
