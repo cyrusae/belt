@@ -288,7 +288,7 @@ def test_a_provider_that_overcharges_is_stopped_after_the_fact(conn, world):  # 
     assert done["state"] == "stopped_allocation"
 
 
-def test_money_set_aside_by_a_dead_run_is_released(conn, world):  # noqa: F811
+def test_money_a_dead_run_cannot_account_for_stays_set_aside(conn, world):  # noqa: F811
     lot_id = lot_of(conn, 2)
     plan_id = approve(conn, world, [lot_id], allocation=1)
     conn.execute(
@@ -297,9 +297,9 @@ def test_money_set_aside_by_a_dead_run_is_released(conn, world):  # noqa: F811
     )
     conn.commit()
     with Hostile("ok", good=provider_good) as server:
-        assert go(server, lot_id)["ok"] == 2
+        assert go(server, lot_id)["state"] == "stopped_allocation" and not server.requests
     assert conn.execute("SELECT state, reserved_usd FROM run ORDER BY id").fetchall() == [
-        ("interrupted", 0), ("finished", 0)]  # fmt: skip
+        ("interrupted", Decimal("0.99")), ("stopped_allocation", 0)]  # fmt: skip
 
 
 # ---- trouble --------------------------------------------------------------------------------

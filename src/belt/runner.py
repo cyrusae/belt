@@ -8,6 +8,9 @@ Rules it keeps:
   locks the plan's row, so it also sees a Pause all tap or a cancel at once.
 - Every try is stored as its own response, failures included, with what it cost. Where
   the cost is unknown (the answer was lost or unreadable) the worst case is recorded.
+- Which requests are out is written down before they are sent (`in_flight`). If belt is
+  killed, whatever was out is recorded as a lost answer at its worst case, so a restart
+  cannot spend that money a second time.
 - A request already answered in this project is not sent again.
 - Trouble pauses and asks. After several failures in a row the runner pauses the whole
   plan, which only a Resume tap undoes, and says why on the plan's card.
@@ -136,9 +139,13 @@ def _covering_plan(conn: psycopg.Connection, lot_id: int):
 
 
 def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
-             amount: Decimal, tokens: int = 0) -> str | None:  # fmt: skip
-    """Set `amount` aside for one request, or say why not. One transaction, holding the
-    plan's row, so two runs under one plan cannot both take the last of the ceiling."""
+             works: list[_Work]) -> str | None:  # fmt: skip
+    """Set the worst case of all of `works` aside and note them as in flight, or say why
+    not. One transaction, holding the plan's row, so two runs under one plan cannot both
+    take the last of the ceiling."""
+    amount = sum((w.worst for w in works), Decimal(0))
+    tokens = sum(w.tokens for w in works)
+    each = works[0].tokens
     status, ceiling = conn.execute(
         "SELECT status, ceiling_usd FROM plan WHERE id = %s FOR UPDATE", (plan_id,)
     ).fetchone()
@@ -176,21 +183,81 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
             "ELSE 0 END), 0), count(DISTINCT x.request_id) FILTER (WHERE x.status = 'ok' "
             "OR x.cost_source IS NOT NULL) FROM run r JOIN response x ON x.run_id = r.id "
             "WHERE r.plan_id = %s AND r.lot_id = %s",
-            (tokens, plan_id, lot_id),
+            (each, plan_id, lot_id),
         ).fetchone()
         flying = conn.execute(
             "SELECT COALESCE(sum(reserved_tokens), 0) FROM run WHERE plan_id = %s AND lot_id = %s",
             (plan_id, lot_id),
         ).fetchone()[0]
         if used_tokens + flying + tokens > token_limit \
-                or used_requests + (flying // tokens if tokens else 0) + 1 > request_limit:  # fmt: skip
+                or used_requests + (flying // each if each else 0) + len(works) > request_limit:  # fmt: skip
             conn.rollback()
             return "stopped_limit"
     conn.execute(
         "UPDATE run SET reserved_usd = reserved_usd + %s, reserved_tokens = reserved_tokens + %s "
         "WHERE id = %s", (amount, tokens if token_limit is not None else 0, run_id))  # fmt: skip
+    conn.cursor().executemany(
+        "INSERT INTO in_flight (run_id, request_id, worst_usd, tokens) VALUES (%s, %s, %s, %s)",
+        [(run_id, w.request_id, w.worst, w.tokens if token_limit is not None else 0)
+         for w in works],
+    )  # fmt: skip
     conn.commit()
     return None
+
+
+def _landed(conn: psycopg.Connection, run_id: int, works: list[_Work]) -> None:
+    """These are no longer out: give back exactly what was set aside for them. Does not
+    commit, so that it happens together with whatever is stored about them."""
+    rows = dict(conn.execute(
+        "DELETE FROM in_flight WHERE run_id = %s AND request_id = ANY(%s) "
+        "RETURNING request_id, ARRAY[worst_usd, tokens]",
+        (run_id, [w.request_id for w in works]),
+    ).fetchall())  # fmt: skip
+    # A batch submitted before belt kept these rows has none: go by what is known now.
+    held = [rows.get(w.request_id, (w.worst, w.tokens)) for w in works]
+    conn.execute(
+        "UPDATE run SET reserved_usd = GREATEST(reserved_usd - %s, 0), "
+        "reserved_tokens = GREATEST(reserved_tokens - %s, 0) WHERE id = %s",
+        (sum(h[0] for h in held), int(sum(h[1] for h in held)), run_id),
+    )
+
+
+def _write_off(conn: psycopg.Connection, run_id: int) -> int:
+    """Record everything this run still has in flight as a lost answer at its worst case,
+    and return how many that was. Only for a run that nothing is sending any more. Does
+    not commit."""
+    return conn.execute(
+        "WITH lost AS (DELETE FROM in_flight WHERE run_id = %(run)s RETURNING *), "
+        "told AS (INSERT INTO response (request_id, run_id, status, error, cost_usd, "
+        "cost_source, started_at, attempt, extra) SELECT request_id, run_id, 'error', "
+        "'belt stopped before the answer came back; it may have been carried out', worst_usd, "
+        "'assumed worst case: belt stopped before the answer', set_aside_at, 1, "
+        "'{\"flags\": [\"belt_stopped\"]}' FROM lost RETURNING id, request_id), "
+        "items AS (INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
+        "SELECT %(run)s, li.id, 'error', told.id FROM told JOIN lot_item li "
+        "ON li.request_id = told.request_id "
+        "AND li.lot_id = (SELECT lot_id FROM run WHERE id = %(run)s) "
+        "ON CONFLICT (run_id, lot_item_id) DO UPDATE "
+        "SET outcome = EXCLUDED.outcome, response_id = EXCLUDED.response_id), "
+        "freed AS (UPDATE run SET "
+        "reserved_usd = GREATEST(reserved_usd - (SELECT COALESCE(sum(worst_usd), 0) FROM lost), 0), "
+        "reserved_tokens = GREATEST(reserved_tokens - (SELECT COALESCE(sum(tokens), 0) FROM lost), 0) "
+        "WHERE id = %(run)s) SELECT count(*) FROM lost",
+        {"run": run_id},
+    ).fetchone()[0]
+
+
+def _close_dead(conn: psycopg.Connection, run_id: int) -> int:
+    """Close a run belt was stopped in the middle of. The caller holds its lot's lock.
+    Money set aside that no in-flight row explains stays set aside: nobody knows what it
+    was for, so nobody can say it was not spent."""
+    _write_off(conn, run_id)
+    return conn.execute(
+        "UPDATE run SET state = 'interrupted', status = 'incomplete', "
+        "ended_at = COALESCE(ended_at, now()), note = 'belt stopped while this was running' "
+        "WHERE id = %s AND state = 'running'",
+        (run_id,),
+    ).rowcount
 
 
 def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "sync",
@@ -223,11 +290,7 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
             "SET outcome = EXCLUDED.outcome, response_id = EXCLUDED.response_id",
             (run_id, lot_item_id, "ok" if ok else "error", response_id),
         )
-    conn.execute(
-        "UPDATE run SET reserved_usd = GREATEST(reserved_usd - %s, 0), "
-        "reserved_tokens = GREATEST(reserved_tokens - %s, 0) WHERE id = %s",
-        (work.worst, work.tokens, run_id),
-    )
+    _landed(conn, run_id, [work])
     conn.commit()
     return ok
 
@@ -278,11 +341,12 @@ def run_lot(lot_id: int, bot: Bot | None = None, settings: Settings | None = Non
             conn.rollback()
             # A run with a batch at the provider keeps its state and its money set aside:
             # the answers are still coming and can be collected by running the lot again.
-            conn.execute(
-                "UPDATE run SET state = 'crashed', status = 'incomplete', ended_at = now(), "
-                "reserved_usd = 0, reserved_tokens = 0 WHERE id = %s AND state <> 'submitted'",
-                (run_id,),
-            )
+            # Any other run has nothing coming: what it had sent is written off.
+            if conn.execute(
+                "UPDATE run SET state = 'crashed', status = 'incomplete', ended_at = now() "
+                "WHERE id = %s AND state <> 'submitted'", (run_id,),
+            ).rowcount:  # fmt: skip
+                _write_off(conn, run_id)
             conn.execute("UPDATE run SET note = %s WHERE id = %s",
                          (f"belt failed: {type(error).__name__}: {error}"[:500], run_id))  # fmt: skip
             conn.commit()
@@ -402,12 +466,10 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     if not _lock(conn, lot_id):
         raise NotAllowed(f"Lot {lot_id} is already being run.")
     # Holding the lock means any other run of this lot marked as running is dead.
-    conn.execute(
-        "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, reserved_tokens = 0, "
-        "ended_at = COALESCE(ended_at, now()), note = 'belt stopped while this was running' "
-        "WHERE lot_id = %s AND state = 'running'",
-        (lot_id,),
-    )
+    for (dead,) in conn.execute(
+        "SELECT id FROM run WHERE lot_id = %s AND state = 'running'", (lot_id,)
+    ).fetchall():
+        _close_dead(conn, dead)
     run_id = conn.execute(
         "INSERT INTO run (lot_id, plan_id, mode, account, started_at, state, key_tag) "
         "VALUES (%s, %s, %s, %s, now(), 'running', %s) RETURNING id",
@@ -452,8 +514,7 @@ def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) ->
     with ThreadPoolExecutor(delivery["concurrency"]) as pool:
         while flying or (pending and not stop):
             while pending and not stop and len(flying) < delivery["concurrency"]:
-                stop = _reserve(conn, run_id, plan_id, lot_id, pending[0].worst,
-                                pending[0].tokens)  # fmt: skip
+                stop = _reserve(conn, run_id, plan_id, lot_id, pending[:1])
                 if stop:
                     break
                 work = pending.pop(0)
@@ -519,6 +580,10 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
             return {"run_id": run_id, "lot_id": lot_id, "plan_id": plan_id, "state": "submitted",
                     "status": "incomplete", "note": outcome}  # fmt: skip
         stop, sent, batch_note = outcome
+        lost = _write_off(conn, run_id)
+        if lost and not stop:
+            batch_note = (f"belt stopped while submitting {lost} of these requests and kept no "
+                          "batch id for them, so they are recorded at their worst case.")  # fmt: skip
         failures_in_a_row, last_error = 0, None
     else:
         stop, sent, failures_in_a_row, last_error = _sync(conn, run_id, lot_id, s, ctx, todo)
@@ -538,6 +603,8 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
                 f"The last failure: {last_error}")[:900]  # fmt: skip
     elif stop:
         note = batch_note or STOPPED.get(stop, f"The plan is {stop.removeprefix('plan_')}.")
+    else:
+        note = batch_note
     conn.execute(
         "UPDATE run SET state = %s, status = %s, ended_at = now(), cost_usd = %s, "
         "reserved_usd = 0, reserved_tokens = 0, note = %s WHERE id = %s",
@@ -606,8 +673,8 @@ def _tell(conn: psycopg.Connection, bot: Bot | None, summary: dict, facts: list[
 
 def sweep_dead(conn: psycopg.Connection) -> int:
     """Close runs marked as sending that nothing is sending any more (belt was stopped
-    mid-run) and release the money they had set aside. A live run holds its lot's lock,
-    so a lot whose lock is free has no live run."""
+    mid-run), recording what they had in flight as lost at its worst case. A live run holds
+    its lot's lock, so a lot whose lock is free has no live run."""
     closed = 0
     for run_id, lot_id in conn.execute(
         "SELECT id, lot_id FROM run WHERE state = 'running' ORDER BY id"
@@ -615,12 +682,7 @@ def sweep_dead(conn: psycopg.Connection) -> int:
         if not _lock(conn, lot_id):
             continue
         try:
-            closed += conn.execute(
-                "UPDATE run SET state = 'interrupted', status = 'incomplete', reserved_usd = 0, reserved_tokens = 0, "
-                "ended_at = COALESCE(ended_at, now()), "
-                "note = 'belt stopped while this was running' WHERE id = %s AND state = 'running'",
-                (run_id,),
-            ).rowcount
+            closed += _close_dead(conn, run_id)
             conn.commit()
         finally:
             conn.execute("SELECT pg_advisory_unlock(%s, %s)", (LOCK_SPACE, lot_id))
