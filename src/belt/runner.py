@@ -373,9 +373,28 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
              None if writer else token_ids),
         ).fetchone()[0]  # fmt: skip
         if captured and writer is not None:
-            pointer = writer.write(response_id, work.request_id, logprobs, token_ids, prompt_ids)
-            conn.execute("UPDATE response SET extra = jsonb_set(extra, '{captured}', %s::jsonb) "
-                         "WHERE id = %s", (json.dumps(pointer), response_id))  # fmt: skip
+            try:
+                if writer.failed:
+                    raise OSError(writer.failed)
+                pointer = writer.write(response_id, work.request_id, logprobs, token_ids,
+                                       prompt_ids)  # fmt: skip
+                conn.execute(
+                    "UPDATE response SET extra = jsonb_set(extra, '{captured}', %s::jsonb) "
+                    "WHERE id = %s", (json.dumps(pointer), response_id))  # fmt: skip
+            except OSError as error:
+                # The capture file could not be written (a full disk, most likely). The
+                # answer is paid for and must not be lost over where its log probabilities
+                # were going: keep them in the database, and say so on the response.
+                writer.failed = writer.failed or f"{type(error).__name__}: {error}"[:200]
+                log.warning("run %s: capture file not written (%s); kept in the database",
+                            run_id, writer.failed)  # fmt: skip
+                conn.execute(
+                    "UPDATE response SET logprobs = %s, token_ids = %s, extra = jsonb_set("
+                    "jsonb_set(extra, '{flags}', (extra->'flags') || "
+                    "'[\"captures_kept_in_database\"]'::jsonb), '{prompt_token_ids}', %s::jsonb) "
+                    "WHERE id = %s",
+                    (None if logprobs is None else json.dumps(logprobs, ensure_ascii=False),
+                     token_ids, json.dumps(prompt_ids), response_id))  # fmt: skip
         telemetry.tried(provider, mode, t["status"], t["cost_usd"])
     ok = bool(work.tries) and work.tries[-1]["status"] == "ok"
     for lot_item_id in work.lot_item_ids:
@@ -403,6 +422,10 @@ STOPPED = {
     "stopped_storage": "The next answer's log probabilities or token ids could pass the room "
                        "this lot was approved to take. Sending it needs a superseding plan "
                        "with a larger storage limit, and approval.",
+    "stopped_capture_files": "The files this lot's log probabilities go to could not be "
+                             "written, most likely because the capture volume is full. "
+                             "What had been sent was kept, with its log probabilities in the "
+                             "database. Nothing more is sent until there is room.",
     "plan_paused": "The plan was paused. Requests already sent were allowed to finish.",
     "plan_cancelled": "The plan was cancelled. Requests already sent were allowed to finish.",
     "submit_refused": "The provider refused the batch. Nothing was sent.",
@@ -620,6 +643,9 @@ def _sync(conn, run_id: int, lot_id: int, s: Settings, ctx: dict, todo: dict) ->
     with ThreadPoolExecutor(delivery["concurrency"]) as pool:
         while flying or (pending and not stop):
             while pending and not stop and len(flying) < delivery["concurrency"]:
+                if ctx.get("writer") is not None and ctx["writer"].failed:
+                    stop = "stopped_capture_files"  # those in flight finish; no more go
+                    break
                 stop = _reserve(conn, run_id, plan_id, lot_id, pending[:1])
                 if stop:
                     break
@@ -767,7 +793,8 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
     if stop == "paused_failures":
         # The lot stops and a person is asked. The rest of the plan carries on.
         checkpoints.stop_and_ask(conn, bot, plan_id, lot_id, "failures", note, facts)
-    elif stop in ("stopped_allocation", "stopped_ceiling", "stopped_limit", "stopped_storage"):
+    elif stop in ("stopped_allocation", "stopped_ceiling", "stopped_limit", "stopped_storage",
+                  "stopped_capture_files"):  # fmt: skip
         _tell(conn, bot, summary, facts)
     if sealed and ctx["hold_after"]:
         held = (f"Lot {slug} sealed with all {len(project_wide):,} items answered. "
