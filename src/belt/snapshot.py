@@ -285,15 +285,19 @@ def _copy(conn, lite, table: str, name: str, where: str, columns: list, project_
     if table == "response" and not with_captures:
         hidden |= {"logprobs", "token_ids"}
     keep = [(c, t) for c, t in columns if c not in hidden]
-    select = [f'"{c}"' for c, _ in keep]
+    # JSON and arrays are asked for as text. Otherwise each value would be parsed into
+    # Python on the way in and written back out as JSON on the way to SQLite, which for
+    # a million request bodies is most of the time a snapshot takes.
+    select = [f'"{c}"::text' if t in ("jsonb", "json")
+              else f'to_jsonb("{c}")::text' if t == "ARRAY" else f'"{c}"' for c, t in keep]  # fmt: skip
     made = [f'"{c}" {_affinity(t)}' for c, t in keep]
     if table == "response":
         # Flags get a column of their own; the raw answer goes only if asked for.
         at = [c for c, _ in keep].index("extra")
-        select[at] = "extra->'flags'"
+        select[at] = "(extra->'flags')::text"
         made[at] = '"flags" TEXT'
         if with_raw:
-            select.append("extra->'raw'")
+            select.append("(extra->'raw')::text")
             made.append('"raw" TEXT')
     key = ' PRIMARY KEY' if keep[0][0] == "id" else ""  # fmt: skip
     made[0] += key
