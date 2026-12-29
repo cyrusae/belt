@@ -127,6 +127,9 @@ def plan_hash(lots: list[dict], ceiling_usd) -> str:
                     # plan hashes as it always did.
                     **({"limits": {"requests": x["request_limit"], "tokens": x["token_limit"]}}
                        if x.get("token_limit") is not None else {}),
+                    # Only for lots that ask for log probabilities or token ids.
+                    **({"captures": {"store": x["capture_store"], "bytes": x["storage_limit"]}}
+                       if x.get("capture_store") else {}),
                 }
                 for x in lots
             ),
@@ -202,6 +205,7 @@ def create_plan(
                              "request_limit and token_limit are for lots on your own hardware.")  # fmt: skip
         else:
             x["request_limit"] = x["token_limit"] = None
+        _captures(conn, x, via)
         if x.get("allocation_usd") is None:
             if not x["estimate"]["priced"]:
                 route = x["estimate"]["route"]
@@ -232,6 +236,8 @@ def create_plan(
                 "delivery": x["delivery"],
                 "request_limit": x["request_limit"],
                 "token_limit": x["token_limit"],
+                "capture_store": x["capture_store"],
+                "storage_limit": x["storage_limit"],
             }
             for x in lots
         ],
@@ -250,11 +256,12 @@ def create_plan(
     ).fetchone()[0]  # fmt: skip
     conn.cursor().executemany(
         "INSERT INTO plan_lot (plan_id, lot_id, allocation_usd, depends_on, hold_after, "
-        "estimate, mode, delivery, request_limit, token_limit) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        "estimate, mode, delivery, request_limit, token_limit, capture_store, storage_limit) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
         [(plan_id, x["lot_id"], x["allocation_usd"], x.get("depends_on", []),
           x.get("hold_after", False), json.dumps(x["estimate"]), x["mode"],
-          json.dumps(x["delivery"]), x["request_limit"], x["token_limit"]) for x in lots],
+          json.dumps(x["delivery"]), x["request_limit"], x["token_limit"],
+          x["capture_store"], x["storage_limit"]) for x in lots],
     )  # fmt: skip
     conn.commit()
     return plan_id
@@ -263,12 +270,60 @@ def create_plan(
 # ---- the card ------------------------------------------------------------------------------
 
 
+def _captures(conn: psycopg.Connection, x: dict, via) -> None:
+    """Settle where a lot's log probabilities and token ids are kept and how much room
+    they may take. They can dwarf the answers, so the room is approved like the money."""
+    from belt import captures
+
+    want, worst = x["estimate"].get("capture"), x["estimate"].get("capture_worst_bytes") or 0
+    store, limit = x.pop("store_captures", None), x.pop("storage_limit_bytes", None)
+    lot = f"Lot {x['lot_id']}"
+    if not want:
+        if store or limit:
+            raise NotAllowed(f"{lot} asks for no log probabilities or token ids, so it has "
+                             "nothing to store. Leave store_captures and storage_limit_bytes out.")  # fmt: skip
+        x["capture_store"] = x["storage_limit"] = None
+        return
+    store = store or "database"
+    if store == "files":
+        if captures.directory() is None:
+            raise NotAllowed(f"{lot}: keeping captures in files needs BELT_CAPTURE_DIR set "
+                             "where belt runs. Use the database, or have a person set it.")  # fmt: skip
+        if x["mode"] != "sync":
+            raise NotAllowed(f"{lot}: captures can be kept in files only for sync lots so far.")
+    what = "log probabilities" + (f" with {want['top_logprobs']} alternatives per token"
+                                  if want["top_logprobs"] else "") if want["logprobs"] \
+        else "token ids"  # fmt: skip
+    if limit is None:
+        if worst > captures.ASK_ABOVE:
+            raise NotAllowed(
+                f"{lot} asks for {what}, which could take up to {captures.human(worst)}. Above "
+                f"{captures.human(captures.ASK_ABOVE)} the plan must say how much room they may "
+                "take: give storage_limit_bytes for this lot. Fewer alternatives per token, a "
+                "lower max_tokens, or store_captures \"files\" all make it cheaper to keep.")  # fmt: skip
+        limit = max(worst, 1)
+    elif x["mode"] == "batch" and limit < worst:
+        raise NotAllowed(f"{lot} is a batch, which is submitted whole, so its captures cannot "
+                         f"be stopped part way. Its storage limit must cover all of it: "
+                         f"{captures.human(worst)}.")  # fmt: skip
+    free = captures.free_bytes(conn, store)
+    if free is not None and min(limit, worst) > free * captures.SHARE_OF_FREE:
+        where = "capture files' disk" if store == "files" else "database's volume"
+        raise NotAllowed(
+            f"{lot} could store up to {captures.human(min(limit, worst))} of {what}, and the "
+            f"{where} has {captures.human(free)} free. belt plans to fill at most half of what "
+            "is free. Ask for fewer alternatives, set a lower storage_limit_bytes, "
+            + ("or have the disk grown." if store == "files"
+               else "keep them in files, or have the volume grown."))  # fmt: skip
+    x["capture_store"], x["storage_limit"] = store, int(limit)
+
+
 def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     rows = conn.execute(
         "SELECT l.id, l.content_hash, l.n_items, l.params, o.id, o.slug, o.kind, "
         "s.route_model_id, s.api_provider, s.inference_provider, pl.allocation_usd, "
         "pl.hold_after, p.slug, p.label, p.registered_at, pl.estimate, pl.mode, pl.delivery, "
-        "pl.request_limit, pl.token_limit "
+        "pl.request_limit, pl.token_limit, pl.capture_store, pl.storage_limit "
         'FROM plan_lot pl JOIN lot l ON l.id = pl.lot_id JOIN "order" o ON o.id = l.order_id '
         "JOIN setup s ON s.id = o.setup_id JOIN protocol p ON p.id = o.protocol_id "
         "WHERE pl.plan_id = %s ORDER BY o.slug, l.id",
@@ -277,7 +332,7 @@ def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:
     keys = ("lot_id", "lot_hash", "n_items", "params", "order_id", "order", "kind", "model",
             "api_provider", "inference_provider", "allocation_usd", "hold_after", "protocol",
             "label", "registered_at", "estimate", "mode", "delivery", "request_limit",
-            "token_limit")  # fmt: skip
+            "token_limit", "capture_store", "storage_limit")  # fmt: skip
     lots = [dict(zip(keys, row, strict=True)) for row in rows]
     if any(x["token_limit"] is not None for x in lots):
         from belt import endpoints
@@ -433,6 +488,18 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
             f"{len(own)} lot(s), {sum(x['request_limit'] for x in own):,} requests, "
             f"{sum(x['token_limit'] for x in own):,} output tokens"[:80],
             "Own hardware", note=f"limits, not dollars. Advisory: {note}"[:120]))  # fmt: skip
+    kept = [x for x in lots if x.get("capture_store")]
+    if kept:
+        from belt import captures
+
+        tops = sorted({(x["estimate"].get("capture") or {}).get("top_logprobs", 0) for x in kept})
+        where = sorted({x["capture_store"] for x in kept})
+        head.append(_fact(
+            f"up to {captures.human(sum(x['storage_limit'] for x in kept))} in "
+            f"{' and '.join('the database' if w == 'database' else 'files' for w in where)}"[:80],
+            "Stored captures",
+            note=(f"{len(kept)} lot(s) keep log probabilities or token ids; alternatives per "
+                  f"token: {', '.join(map(str, tops))}")[:120]))  # fmt: skip
     estimates = [x["estimate"] or {} for x in lots]
     priced = [e for e in estimates if e.get("priced")]
     if priced:

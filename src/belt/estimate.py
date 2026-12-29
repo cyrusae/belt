@@ -16,7 +16,7 @@ from decimal import Decimal
 
 import psycopg
 
-from belt import prices, providers
+from belt import captures, prices, providers
 from belt.providers import openrouter
 
 # What the cheaper ways of sending usually cost, as a share of the full price. Assumed, not
@@ -93,6 +93,10 @@ def estimate_lot(conn: psycopg.Connection, lot_id: int, as_if_new: bool = False,
         "typical_from": f"{seen[2]} earlier responses in this order" if from_history
                         else "half the output limit",
         "priced": False, "worst_usd": None, "typical_usd": None, "expected_usd": None,
+        # Log probabilities and token ids, if the lot asks for them: what, and the most
+        # room they could take.
+        "capture": captures.asked(lot_params),
+        "capture_worst_bytes": captures.per_request(lot_params, worst_output, input_tokens),
         "mode": mode, "price": None,
         "route": {"api_provider": api_provider, "model": model,
                   "inference_provider": inference_provider},

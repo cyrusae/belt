@@ -1,0 +1,13 @@
+# Where belt-dev keeps log probabilities and token ids for lots whose plan says "files".
+# Applied by hand, like dev-database.yaml: kubectl apply -f k8s/dev-captures.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: belt-captures
+  namespace: belt-dev
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: longhorn-bulk
+  resources:
+    requests:
+      storage: 5Gi

@@ -1,12 +1,14 @@
 """Sending to a vLLM server the researcher runs or rents."""
 
+import hashlib
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 
-from belt import approvals, endpoints, runner, submit
+from belt import approvals, captures, endpoints, runner, snapshot, submit
 from belt.app import app
 from belt.providers import vllm
 from tests.hostile import Hostile
@@ -266,7 +268,9 @@ def test_log_probabilities_and_token_ids_are_asked_for_and_kept(conn, world):  #
         sent = json.loads(next(b for _, path, b in server.requests if path == vllm.PATH))
     assert (sent["logprobs"], sent["top_logprobs"], sent["return_token_ids"]) == (True, 2, True)
     kept, ids, extra = conn.execute("SELECT logprobs, token_ids, extra FROM response").fetchone()
-    assert kept == lp and ids == [7566, 374] and extra["prompt_token_ids"] == [151644, 872, 198]
+    assert kept["v"] == 1 and kept["tokens"] == ["She", " is"]  # the compact layout
+    assert captures.expand(kept) == lp  # and exactly what the server sent comes back
+    assert ids == [7566, 374] and extra["prompt_token_ids"] == [151644, 872, 198]
     assert extra["flags"] == []
     # Stored once: the raw answer points at the columns.
     assert extra["raw"]["choices"][0]["logprobs"] == runner.MOVED
@@ -283,3 +287,166 @@ def test_log_probabilities_and_token_ids_are_asked_for_and_kept(conn, world):  #
         assert go(other)["ok"] == 1
     assert conn.execute("SELECT extra->'flags', logprobs FROM response ORDER BY id DESC LIMIT 1"
                         ).fetchone() == (["logprobs_not_returned", "token_ids_not_returned"], None)  # fmt: skip
+
+
+# ---- how much room captures may take, and where they go -------------------------------------
+
+LP = [{"token": "She", "logprob": -0.1, "bytes": [83, 104, 101],
+       "top_logprobs": [{"token": t, "logprob": -1.5, "bytes": list(t.encode())}
+                        for t in ("She", "He", "It")]}] * 40  # fmt: skip
+
+
+def capturing(path_text="She " * 40):
+    plain = serving(tokens=40)
+
+    def good(path: str) -> bytes:
+        body = json.loads(plain(path))
+        if path == vllm.PATH:
+            body["prompt_token_ids"] = [1, 2, 3]
+            body["choices"][0].update(logprobs={"content": LP}, token_ids=list(range(40)))
+        return json.dumps(body).encode()
+    return good
+
+
+def capture_lot(conn, order, n=3, top=3, limit=40):  # noqa: F811
+    items = [{"item_key": f"n{i}", "messages": [{"role": "user", "content": f"Describe {i}."}]}
+             for i in range(n)]  # fmt: skip
+    params = {"max_tokens": limit, "logprobs": True, "top_logprobs": top, "return_token_ids": True}
+    return submit.submit_lot(conn, "trial", "scratch", order, SETUP, items, params)["lot_id"]
+
+
+def test_the_layout_gives_back_exactly_what_was_sent_and_is_smaller():
+    odd = [{"token": "\ufffd", "logprob": -3.0, "bytes": [240, 159], "top_logprobs": [
+               {"token": "\ufffd", "logprob": -3.0, "bytes": [240, 159]}, {"token": "a", "logprob": -4.0}]},
+           {"token": "b", "logprob": -0.5}, {"token": "c", "logprob": -0.1, "bytes": [99]}]  # fmt: skip
+    for sent in (LP, odd, [{"token": "a", "logprob": 0, "new_field": 1}], [{"token": "a"}]):
+        assert captures.expand(captures.compact(sent)) == sent
+    assert captures.expand(LP) == LP  # a row from before the layout existed
+    as_sent, kept = len(json.dumps(LP)), len(json.dumps(captures.compact(LP)))
+    assert kept * 2 < as_sent
+    assert kept <= captures.per_request({"logprobs": True, "top_logprobs": 3}, 40)  # an upper bound
+
+
+def test_room_for_captures_is_part_of_the_plan(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    lot_id = capture_lot(conn, "lp")
+    worst = 3 * captures.per_request({"logprobs": True, "top_logprobs": 3,
+                                      "return_token_ids": True}, 40, 0)  # fmt: skip
+    plan_id = approvals.create_plan(conn, "trial", [{"lot_id": lot_id}], 0)
+    store, limit = conn.execute("SELECT capture_store, storage_limit FROM plan_lot "
+                                "WHERE plan_id = %s", (plan_id,)).fetchone()  # fmt: skip
+    assert store == "database" and worst <= limit <= worst * 2  # the default: all of it
+    assert approvals.create_plan(conn, "trial", [
+        {"lot_id": lot_id, "storage_limit_bytes": 5000}], 0) != plan_id  # part of what is approved
+    approvals.request_approval(conn, world, plan_id)
+    card = json.dumps(world.asks[-1])
+    assert "Stored captures" in card and "in the database" in card
+    assert "alternatives per token: 3" in card
+
+    # Above the threshold the plan has to say how much room.
+    monkeypatch.setattr(captures, "ASK_ABOVE", 1000)
+    with pytest.raises(approvals.NotAllowed, match="must say how much room.*storage_limit_bytes"):
+        approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "delivery": {"retries": 1}}], 0)
+    assert approvals.create_plan(conn, "trial", [
+        {"lot_id": lot_id, "storage_limit_bytes": 9000, "delivery": {"retries": 1}}], 0)
+    # What will not fit is refused: at most half of what is free.
+    monkeypatch.setattr(captures, "free_bytes", lambda conn, store: 10_000)
+    with pytest.raises(approvals.NotAllowed, match="has 10.0 KB free.*at most half"):
+        approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "storage_limit_bytes": 6000}], 0)
+    assert approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "storage_limit_bytes": 4000}], 0)
+    monkeypatch.undo()
+    # Files need somewhere to go, and a lot with nothing to keep takes neither setting.
+    monkeypatch.delenv("BELT_CAPTURE_DIR", raising=False)
+    with pytest.raises(approvals.NotAllowed, match="needs BELT_CAPTURE_DIR"):
+        approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "store_captures": "files"}], 0)
+    with pytest.raises(approvals.NotAllowed, match="nothing to store"):
+        approvals.create_plan(conn, "trial", [{"lot_id": lot(conn), "storage_limit_bytes": 5}], 0)
+
+
+def test_the_storage_limit_holds(conn, world, tmp_path):  # noqa: F811
+    lot_id = capture_lot(conn, "lp", n=4)
+    each = captures.per_request({"logprobs": True, "top_logprobs": 3, "return_token_ids": True},
+                                40, vllm.input_tokens_at_most(
+                                    {"messages": [{"role": "user", "content": "Describe 0."}]}))  # fmt: skip
+    # Room is set aside at the most an answer could take, and what it really took is
+    # counted afterwards. This limit has room to set aside one answer, then not another.
+    approve(conn, world, [{"lot_id": lot_id, "storage_limit_bytes": each}])
+    with Hostile("ok", good=capturing()) as server:
+        register(conn, server)
+        done = go(lot_id, world)
+    assert (done["state"], done["ok"], done["not_sent"]) == ("stopped_storage", 1, 3)
+    assert "room this lot was approved to take" in done["note"]
+    stored, reserved = conn.execute("SELECT stored_bytes, reserved_bytes FROM run").fetchone()
+    assert 0 < stored <= each and reserved == 0
+    # Left out of a snapshot unless asked for.
+    for with_captures, expected in ((False, False), (True, True)):
+        snapshot.take(conn, "trial", tmp_path, with_captures=with_captures)
+        with sqlite3.connect(tmp_path / "trial.sqlite") as lite:
+            columns = {r[1] for r in lite.execute("PRAGMA table_info(response)")}
+        assert ("logprobs" in columns) is expected
+
+
+def test_captures_can_go_to_files_and_be_read_back(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    from fastapi.testclient import TestClient
+
+    from belt import clients
+
+    monkeypatch.setenv("BELT_CAPTURE_DIR", str(tmp_path))
+    monkeypatch.setattr(captures, "PART_BYTES", 2500)  # small parts, to see one roll over
+    lot_id = capture_lot(conn, "lp", n=3)
+    plan_id = approve(conn, world, [{"lot_id": lot_id, "store_captures": "files"}])
+    assert "in files" in json.dumps(world.asks[-1])
+    with Hostile("ok", good=capturing()) as server:
+        register(conn, server)
+        assert go(lot_id, world)["ok"] == 3
+    rows = conn.execute("SELECT id, logprobs, token_ids, extra FROM response ORDER BY id").fetchall()
+    assert all(r[1] is None and r[2] is None for r in rows)  # not in the database
+    assert "prompt_token_ids" not in rows[0][3]
+    pointers = [r[3]["captured"] for r in rows]
+    assert pointers[0] == {"file": f"trial/lot-{lot_id}/run-1/part-0001.jsonl.gz", "line": 1}
+    assert len({p["file"] for p in pointers}) > 1  # rolled over to a second part
+    # Each part is an artifact of the lot, with its hash.
+    parts = sorted(tmp_path.rglob("part-*.jsonl.gz"))
+    kept = conn.execute(
+        "SELECT a.sha256, a.bytes, loc.uri, k.lot_id FROM artifact a JOIN artifact_location loc "
+        "ON loc.artifact_id = a.id JOIN artifact_link k ON k.artifact_id = a.id ORDER BY loc.uri"
+    ).fetchall()
+    assert len(kept) == len(parts) and {k[3] for k in kept} == {lot_id}
+    assert kept[0][0] == hashlib.sha256(parts[0].read_bytes()).hexdigest()
+    assert kept[0][2] == "capture://" + pointers[0]["file"]
+    # Read back as the server sent them, by function and by route.
+    got = captures.read(conn, rows[2][0])
+    assert got["kept_in"] == "files" and got["logprobs"] == LP
+    assert got["token_ids"] == list(range(40)) and got["prompt_token_ids"] == [1, 2, 3]
+    token = clients.add(conn, "reader", False, "trial")
+    conn.commit()
+    with TestClient(app) as http:
+        seen = http.get(f"/responses/{rows[0][0]}/captures",
+                        headers={"Authorization": f"Bearer {token}"})  # fmt: skip
+        assert seen.status_code == 200 and seen.json()["logprobs"] == LP
+        assert http.get("/responses/999999/captures",
+                        headers={"Authorization": f"Bearer {token}"}).status_code == 404  # fmt: skip
+    # A file a stopped belt never recorded is picked up later.
+    conn.execute("DELETE FROM artifact_link; DELETE FROM artifact_location; DELETE FROM artifact")
+    conn.commit()
+    assert captures.register_orphans(conn) == len(parts)
+    assert captures.register_orphans(conn) == 0
+    assert count(conn, "SELECT status FROM plan WHERE id = %s", plan_id) == "completed"
+
+
+def test_room_held_for_a_lost_request_is_given_back(conn, world):  # noqa: F811
+    """A request that was out when belt stopped brought no log probabilities back, so
+    the room held for them is free again; the tokens and money are still counted."""
+    lot_id = capture_lot(conn, "lp", n=1)
+    plan_id = approve(conn, world, [{"lot_id": lot_id}])
+    request_id = count(conn, "SELECT request_id FROM lot_item WHERE lot_id = %s", lot_id)
+    run_id = conn.execute(
+        "INSERT INTO run (lot_id, plan_id, mode, state, started_at, reserved_tokens, "
+        "reserved_bytes) VALUES (%s, %s, 'sync', 'running', now(), 40, 7000) RETURNING id",
+        (lot_id, plan_id)).fetchone()[0]  # fmt: skip
+    conn.execute("INSERT INTO in_flight (run_id, request_id, worst_usd, tokens, nbytes) "
+                 "VALUES (%s, %s, 0, 40, 7000)", (run_id, request_id))  # fmt: skip
+    assert runner._write_off(conn, run_id) == 1
+    conn.commit()
+    assert conn.execute("SELECT reserved_bytes, reserved_tokens, stored_bytes FROM run "
+                        "WHERE id = %s", (run_id,)).fetchone() == (0, 0, 0)  # fmt: skip
+    assert count(conn, "SELECT extra->'flags' FROM response") == ["belt_stopped"]

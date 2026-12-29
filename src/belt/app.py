@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
-from belt import api, approvals, checkpoints, db, outbox, panel, runner, telemetry
+from belt import api, approvals, captures, checkpoints, db, outbox, panel, runner, telemetry
 
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_000_000
@@ -79,6 +79,7 @@ def pick_up_batches() -> int:
     instance after belt was restarted. A lot already being collected refuses a second run."""
     with telemetry.quiet(), db.connect() as conn:
         closed = runner.sweep_dead(conn)  # runs belt was stopped in the middle of
+        captures.register_orphans(conn)  # and any capture files they left unrecorded
         if closed:
             log.info("closed %s run(s) that were interrupted", closed)
         if not os.environ.get("OPENROUTER_API_KEY"):
