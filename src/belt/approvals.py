@@ -79,16 +79,21 @@ def _spent(value) -> str:
 # How a lot is sent. A plan may leave any of these out; belt fills in the default, stores
 # the result, hashes it and shows it on the card, so a tap always covers all four.
 DELIVERY = {  # name: (default, least, most, how the card says it)
-    "concurrency": (4, 1, 32, "{} at a time"),
+    "concurrency": (4, 1, 128, "{} at a time"),
     "pause_after": (5, 1, 1000, "pause after {} failures in a row"),
     "retries": (2, 0, 5, "{} retries of a 'not now'"),
     "timeout_s": (300, 1, 3600, "{} s per request"),
 }
 DELIVERY_DEFAULTS = {name: spec[0] for name, spec in DELIVERY.items()}
+# A paid API is sent to a few requests at a time, out of caution with someone else's rate
+# limits. A vLLM server of your own is built to take many at once and batches them on the
+# GPU, so a few at a time would leave it mostly idle.
+OWN_HARDWARE_CONCURRENCY = 32
 
 
-def resolve_delivery(given: dict | None, lot_id=None) -> dict:
-    """All four settings, with defaults filled in. Refuses unknown names and odd values."""
+def resolve_delivery(given: dict | None, lot_id=None, own_hardware: bool = False) -> dict:
+    """All four settings, with defaults filled in. Refuses unknown names and odd values.
+    On the researcher's own hardware the default is more requests at a time."""
     given = given or {}
     where = f"Lot {lot_id}: " if lot_id is not None else ""
     unknown = sorted(set(given) - set(DELIVERY))
@@ -97,6 +102,8 @@ def resolve_delivery(given: dict | None, lot_id=None) -> dict:
                          f"The settings are {', '.join(DELIVERY)}.")  # fmt: skip
     out = {}
     for name, (default, least, most, _) in DELIVERY.items():
+        if own_hardware and name == "concurrency":
+            default = OWN_HARDWARE_CONCURRENCY
         value = given.get(name, default)
         if type(value) is not int or not least <= value <= most:
             raise NotAllowed(f"{where}delivery.{name} is a whole number from {least} to {most}.")
@@ -179,8 +186,10 @@ def create_plan(
         x.setdefault("mode", "sync")
         if x["mode"] not in estimate.MODE_SHARE:
             raise NotAllowed(f"Lot {x['lot_id']}: mode must be sync, flex or batch.")
-        x["delivery"] = resolve_delivery(x.get("delivery"), x["lot_id"])
         x["estimate"] = estimate.estimate_lot(conn, x["lot_id"], mode=x["mode"])
+        x["delivery"] = resolve_delivery(
+            x.get("delivery"), x["lot_id"],
+            providers.own_hardware(x["estimate"]["route"]["api_provider"]))  # fmt: skip
         via = providers.get(x["estimate"]["route"]["api_provider"])
         if via is not None and x["mode"] not in via.MODES:
             raise NotAllowed(f"Lot {x['lot_id']}: belt can send to {via.NAME} as "
@@ -399,8 +408,11 @@ def _lot_row(x: dict, prefix: str = "", suffix: str = "") -> dict:
         facts.append(_fact("hold after"))
     for setting in DELIVERY:  # only what differs from the default; the head has the rest
         if x["delivery"][setting] != DELIVERY_DEFAULTS[setting]:
+            usual = (setting == "concurrency" and x.get("token_limit") is not None
+                     and x["delivery"][setting] == OWN_HARDWARE_CONCURRENCY)  # fmt: skip
             facts.append(_fact(DELIVERY[setting][3].format(x["delivery"][setting])[:80],
-                               note=f"default {DELIVERY_DEFAULTS[setting]}"))  # fmt: skip
+                               note="the default on your own hardware" if usual
+                               else f"default {DELIVERY_DEFAULTS[setting]}"))  # fmt: skip
     return {"title": name[:80], "facts": facts[:6]}
 
 
