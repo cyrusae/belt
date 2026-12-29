@@ -163,7 +163,7 @@ uv run python -m belt.importers.gender_character <the study's results folder> --
 
 Each results folder becomes a protocol; each file, cell and setup becomes an order with one lot; each row becomes a response, failed tries included. A setup is the model as it was reached, so thinking on and off, and different sampling settings, are different setups. Summary files beside the results are pointed to as artifacts and not loaded. It can also be run again safely.
 
-Tests that touch the database need that Postgres and are skipped without it.
+Tests that touch the database need that Postgres and are skipped without it. `uv run pytest` runs them on four workers, each with its own database that is emptied between tests, in about half a minute; `uv run pytest -n 0` runs them one at a time.
 
 ### Approvals and settings
 

@@ -39,11 +39,14 @@ dev = [
     "httpx2>=2.18",
     "opentelemetry-sdk>=1.46.2",
     "pytest>=9.2",
+    "pytest-xdist>=3.9.0",
     "ruff>=0.17",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Four workers, each with a database of its own. `-n 0` runs them one at a time.
+addopts = "-n 4"
 
 [tool.ruff]
 line-length = 100
