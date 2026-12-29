@@ -193,3 +193,39 @@ def test_a_refused_half_releases_the_half_never_submitted(conn, world):  # noqa:
     assert (done["state"], done["requests_sent"], done["not_sent"]) == ("submit_refused", 0, 4)
     assert count(conn, "SELECT count(*) FROM response") == 0
     assert count(conn, "SELECT count(*) FROM in_flight") == 0
+
+
+def test_a_lost_request_can_be_sent_again_on_hardware_of_your_own(conn, world):  # noqa: F811
+    """The limits a plan gets by default cover the lot once. Sending a lost request again
+    is still that request, so it does not need room for another. This matters at the end
+    of a lot, when every place is taken."""
+    from tests import test_vllm as own
+
+    lot_id = own.lot(conn, n=2)
+    own.approve(conn, world, [{"lot_id": lot_id,
+                               "delivery": {"timeout_s": 30, "concurrency": 2}}])  # fmt: skip
+    holding = Holding("/v1/chat/completions")
+    with Hostile(holding, good=own.serving()) as server:
+        own.register(conn, server)
+        kill_while_in_flight(server, holding, lot_id, 2)
+        wait_until_dead(conn, lot_id)
+        holding.open.set()
+        done = own.go(lot_id)
+    assert (done["state"], done["ok"], done["sealed"]) == ("finished", 2, True)
+
+
+def test_lost_requests_still_use_up_the_limits_for_the_others(conn, world):  # noqa: F811
+    from tests import test_vllm as own
+
+    lot_id = own.lot(conn, n=6)
+    own.approve(conn, world, [{"lot_id": lot_id, "request_limit": 3, "token_limit": 250,
+                               "delivery": {"timeout_s": 30, "concurrency": 2}}])  # fmt: skip
+    holding = Holding("/v1/chat/completions")
+    with Hostile(holding, good=own.serving(tokens=50)) as server:
+        own.register(conn, server)
+        kill_while_in_flight(server, holding, lot_id, 2)
+        wait_until_dead(conn, lot_id)
+        holding.open.set()
+        done = own.go(lot_id)
+    # Three different requests and no fourth; the two lost ones count 100 tokens for good.
+    assert (done["state"], done["ok"], done["not_sent"]) == ("stopped_limit", 3, 3)

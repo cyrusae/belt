@@ -186,14 +186,17 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     if token_limit is not None:
         # A lot on the researcher's own hardware: bounded by requests and output tokens.
         # A try whose answer could not be read counts as the whole output limit; a clean
-        # refusal counts as nothing.
+        # refusal counts as nothing. A request lost when belt was stopped keeps its place in
+        # the count, and sending it again takes that same place; its tokens count each time.
         used_tokens, used_requests = conn.execute(
             "SELECT COALESCE(sum(CASE WHEN x.completion_tokens IS NOT NULL "
             "THEN x.completion_tokens WHEN x.cost_source LIKE 'assumed worst case%%' THEN %s "
             "ELSE 0 END), 0), count(DISTINCT x.request_id) FILTER (WHERE x.status = 'ok' "
-            "OR x.cost_source IS NOT NULL) FROM run r JOIN response x ON x.run_id = r.id "
-            "WHERE r.plan_id = %s AND r.lot_id = %s",
-            (each, plan_id, lot_id),
+            "OR (x.cost_source IS NOT NULL AND NOT (x.extra->'flags' @> '[\"belt_stopped\"]' "
+            "AND (x.request_id = ANY(%s) OR x.request_id IN (SELECT f.request_id FROM in_flight f "
+            "JOIN run o ON o.id = f.run_id WHERE o.plan_id = r.plan_id AND o.lot_id = r.lot_id))))) "
+            "FROM run r JOIN response x ON x.run_id = r.id WHERE r.plan_id = %s AND r.lot_id = %s",
+            (each, [w.request_id for w in works], plan_id, lot_id),
         ).fetchone()
         flying = conn.execute(
             "SELECT COALESCE(sum(reserved_tokens), 0) FROM run WHERE plan_id = %s AND lot_id = %s",
