@@ -215,7 +215,7 @@ def panel(request: Request) -> HTMLResponse:
 def _now(conn) -> str:
     plans = conn.execute(
         "SELECT p.id, j.slug, p.status, p.ceiling_usd, p.pause_note, "
-        "COALESCE((SELECT sum(x.cost_usd::numeric) FROM run u JOIN response x ON x.run_id = u.id "
+        "COALESCE((SELECT sum(cost_now(x)) FROM run u JOIN response x ON x.run_id = u.id "
         " WHERE u.plan_id = p.id), 0), "
         "COALESCE((SELECT sum(reserved_usd) FROM run WHERE plan_id = p.id), 0) "
         "FROM plan p JOIN project j ON j.id = p.project_id "
@@ -226,7 +226,7 @@ def _now(conn) -> str:
         "count(*) FILTER (WHERE state = 'submitted') FROM run"
     ).fetchone()
     day = conn.execute(
-        "SELECT COALESCE(sum(cost_usd::numeric), 0) FROM response WHERE run_id IN "
+        "SELECT COALESCE(sum(cost_now(response)), 0) FROM response WHERE run_id IN "
         "(SELECT id FROM run WHERE plan_id IS NOT NULL) AND ended_at > now() - interval '24 hours'"
     ).fetchone()[0]
     tone, said = _bot_health()

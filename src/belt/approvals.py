@@ -903,6 +903,11 @@ def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None)
         return done(*checkpoints.handle_tap(
             conn, tap, (status, row[9], plan_id, row[10], approver_name), now))  # fmt: skip
 
+    if kind == "correction" and not (status == "pending" and expires_at <= now):
+        from belt import corrections
+
+        return done(*corrections.handle_tap(conn, tap, status, numbers, now))
+
     if kind == "grant" and not (status == "pending" and expires_at <= now):
         from belt import grants
 
@@ -968,6 +973,8 @@ def _decide(conn, request_id, status, user_id, user_name, now, amount=None) -> N
 
 
 def _set_target(conn, kind, plan_id, protocol_id, status, numbers) -> None:
+    if kind == "correction":  # unanswered: nothing was changed, so nothing to undo
+        return
     if kind == "grant":  # only reached when the ask went unanswered
         conn.execute(
             "UPDATE spend_grant SET status = 'expired' WHERE status = 'pending' AND id IN "
@@ -1091,7 +1098,7 @@ def pause_everything(conn: psycopg.Connection, bot: Bot | None, reason: str) -> 
 def lot_spend(conn: psycopg.Connection, lot_id: int, plan_id: int) -> Decimal:
     """What runs of this lot have cost under this plan."""
     value = conn.execute(
-        "SELECT COALESCE(sum(x.cost_usd::numeric), 0) FROM run r JOIN response x ON x.run_id = r.id "
+        "SELECT COALESCE(sum(cost_now(x)), 0) FROM run r JOIN response x ON x.run_id = r.id "
         "WHERE r.lot_id = %s AND r.plan_id = %s",
         (lot_id, plan_id),
     ).fetchone()[0]
@@ -1160,7 +1167,7 @@ def may_start(conn: psycopg.Connection, lot_id: int, next_cost_usd=0) -> tuple[b
             "create a superseding plan with a larger allocation and request approval."
         )
     plan_spent = conn.execute(
-        "SELECT COALESCE(sum(x.cost_usd::numeric), 0) FROM run r JOIN response x ON x.run_id = r.id "
+        "SELECT COALESCE(sum(cost_now(x)), 0) FROM run r JOIN response x ON x.run_id = r.id "
         "WHERE r.plan_id = %s",
         (plan_id,),
     ).fetchone()[0]

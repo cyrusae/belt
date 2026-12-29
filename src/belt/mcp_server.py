@@ -143,6 +143,15 @@ async def get_run(run_id: int) -> dict:
 
 
 @server.tool()
+async def request_correction(note: str, model: str | None = None) -> dict:
+    """Ask a person to correct costs belt assumed at their worst case (lost answers, answers
+    with no usage), using the provider's own total for belt's key. This only asks: nothing
+    changes unless they approve. Refused while anything is in flight on the key. `note`
+    says why you are asking and is shown to them."""
+    return await _call("POST", "/corrections", {"note": note, "model": model})
+
+
+@server.tool()
 async def get_grant(grant_id: int) -> dict:
     """A grant's terms, whether it can be used now, and how much of it is left."""
     return await _call("GET", f"/grants/{grant_id}")
@@ -153,6 +162,13 @@ async def get_captures(response_id: int) -> dict:
     """One response's log probabilities and token ids, as the provider sent them. They
     are large: read them one response at a time, and only for responses you need."""
     return await _call("GET", f"/responses/{response_id}/captures")
+
+
+@server.tool()
+async def list_corrections() -> list[dict]:
+    """Costs that were assumed at their worst case and later corrected by a person: which
+    responses, from what figure to what, and whether the new figure is a share of a total."""
+    return await _call("GET", "/corrections")
 
 
 # ---- doing ---------------------------------------------------------------------------------

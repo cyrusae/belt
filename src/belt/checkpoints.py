@@ -79,7 +79,7 @@ def complete_finished(conn: psycopg.Connection, bot: Bot | None = None) -> list[
             (plan_id,),
         ).fetchone()
         spent = conn.execute(
-            "SELECT COALESCE(sum(x.cost_usd::numeric), 0) FROM run r JOIN response x "
+            "SELECT COALESCE(sum(cost_now(x)), 0) FROM run r JOIN response x "
             "ON x.run_id = r.id WHERE r.plan_id = %s",
             (plan_id,),
         ).fetchone()[0]

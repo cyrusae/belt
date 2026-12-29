@@ -109,7 +109,7 @@ def stats(conn: psycopg.Connection, lot_id: int) -> dict:
         (lot_id,),
     ).fetchall())  # fmt: skip
     tries = conn.execute(
-        "SELECT x.status, count(*), COALESCE(sum(x.cost_usd::numeric), 0) FROM run u "
+        "SELECT x.status, count(*), COALESCE(sum(cost_now(x)), 0) FROM run u "
         "JOIN response x ON x.run_id = u.id WHERE u.lot_id = %s GROUP BY 1",
         (lot_id,),
     ).fetchall()
@@ -210,7 +210,7 @@ def spend(conn: psycopg.Connection, project: str) -> dict:
     project_id = _project_id(conn, project)
     rows = conn.execute(
         "SELECT s.api_provider, COALESCE(x.cost_source, '(no cost recorded)'), count(*), "
-        "COALESCE(sum(x.cost_usd::numeric), 0) FROM response x JOIN request q "
+        "COALESCE(sum(cost_now(x)), 0) FROM response x JOIN request q "
         "ON q.id = x.request_id JOIN setup s ON s.id = q.setup_id WHERE q.project_id = %s "
         "GROUP BY 1, 2 ORDER BY 4 DESC",
         (project_id,),

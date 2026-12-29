@@ -27,26 +27,32 @@ def recorded(conn: psycopg.Connection, key: str) -> dict:
     sent on another key, or before belt recorded which key, are counted apart."""
     tag = key_tag(key)
     rows = conn.execute(
-        "SELECT COALESCE(x.cost_source, '(none)'), count(*), COALESCE(sum(x.cost_usd::numeric), 0) "
+        # A corrected cost is no longer an assumption: it is counted under its own heading,
+        # at the corrected figure, with what was first recorded kept alongside.
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM cost_correction c WHERE c.response_id = x.id) "
+        "THEN 'corrected (was assumed)' ELSE COALESCE(x.cost_source, '(none)') END, count(*), "
+        "COALESCE(sum(cost_now(x)), 0), COALESCE(sum(x.cost_usd::numeric), 0) "
         "FROM response x JOIN run u ON u.id = x.run_id JOIN request q ON q.id = x.request_id "
         "JOIN setup s ON s.id = q.setup_id WHERE u.plan_id IS NOT NULL "
         "AND s.api_provider = 'openrouter' AND u.key_tag = %s GROUP BY 1 ORDER BY 3 DESC",
         (tag,),
     ).fetchall()
     elsewhere = conn.execute(
-        "SELECT count(DISTINCT u.id), COALESCE(sum(x.cost_usd::numeric), 0) FROM run u "
+        "SELECT count(DISTINCT u.id), COALESCE(sum(cost_now(x)), 0) FROM run u "
         "LEFT JOIN response x ON x.run_id = u.id WHERE u.plan_id IS NOT NULL "
         "AND u.key_tag IS DISTINCT FROM %s",
         (tag,),
     ).fetchone()
-    by = {source: {"tries": n, "usd": Decimal(usd)} for source, n, usd in rows}
+    by = {source: {"tries": n, "usd": Decimal(usd), "first_recorded_usd": Decimal(first)}
+          for source, n, usd, first in rows}  # fmt: skip
     total = sum((v["usd"] for v in by.values()), Decimal(0))
     assumed = sum((v["usd"] for k, v in by.items() if k.startswith("assumed")), Decimal(0))
     return {"by_source": by, "total": total, "assumed": assumed,
+            "first_recorded": sum((v["first_recorded_usd"] for v in by.values()), Decimal(0)),
             "other_runs": elsewhere[0], "other_usd": Decimal(elsewhere[1])}  # fmt: skip
 
 
-def compare(conn: psycopg.Connection, key: str, url: str = KEY_URL, transport=None) -> dict:
+def _report(key: str, url: str = KEY_URL, transport=None) -> dict:
     try:
         answer = fetch_json("GET", url, deadline_s=30, transport=transport,
                             headers={"Authorization": f"Bearer {key}"})  # fmt: skip
@@ -56,13 +62,24 @@ def compare(conn: psycopg.Connection, key: str, url: str = KEY_URL, transport=No
     usage = data.get("usage") if isinstance(data, dict) else None
     if isinstance(usage, bool) or not isinstance(usage, (int, float)) or usage < 0:
         raise RuntimeError("OpenRouter's key report has no usable usage figure.")
-    mine, billed = recorded(conn, key), Decimal(str(usage))
+    return data
+
+
+def usage(key: str, url: str = KEY_URL, transport=None) -> Decimal:
+    """What the provider says this key has used, in dollars."""
+    return Decimal(str(_report(key, url, transport)["usage"]))
+
+
+def compare(conn: psycopg.Connection, key: str, url: str = KEY_URL, transport=None) -> dict:
+    data = _report(key, url, transport)
+    mine, billed = recorded(conn, key), Decimal(str(data["usage"]))
     low, high = mine["total"] - mine["assumed"], mine["total"]
     limit = data.get("limit")
     return {
         "billed_usd": billed,
         "recorded_usd": high,
         "of_which_assumed_usd": mine["assumed"],
+        "first_recorded_usd": mine["first_recorded"],
         # The bill should fall between what belt knows was charged and that plus its
         # assumptions. A hair of slack covers rounding in the report.
         "agrees": low - Decimal("0.000001") <= billed <= high + Decimal("0.000001"),
@@ -81,6 +98,8 @@ def main() -> int:
         result = compare(conn, key)
     print(f"OpenRouter says this key has used  ${result['billed_usd']:.6f}")
     print(f"belt recorded                      ${result['recorded_usd']:.6f}")
+    if result["first_recorded_usd"] != result["recorded_usd"]:
+        print(f"  as first recorded, before corrections ${result['first_recorded_usd']:.6f}")
     if result["of_which_assumed_usd"]:
         print(f"  of which assumed, not reported   ${result['of_which_assumed_usd']:.6f}")
     for source, v in result["by_source"].items():

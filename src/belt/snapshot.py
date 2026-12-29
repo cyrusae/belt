@@ -104,6 +104,9 @@ TABLES = [
      "Artifacts that are part of a setup, such as a steering vector."),
     ("import_gap", "import_gap", "project_id = %(p)s",
      "What an import could not recover, counted."),
+    ("cost_correction", "cost_correction", f"response_id IN ({RESPONSES})",
+     ("Costs first assumed at their worst case and later corrected by a person. The response "
+      "row keeps the first figure; is_share says the new one is a share of a total.")),
     ("price", "price", "true", "Every price belt has been told, with where it came from."),
 ]  # fmt: skip
 # Columns that say who or where, or that identify an account. Left out unless private.
@@ -112,7 +115,11 @@ PERSONAL = {
                          "requester", "rendered", "card_owed", "decided_via"},
     "plan": {"requester"}, "spend_grant": {"requester", "client"},
     "run": {"account", "key_tag", "source_path"},
+    "cost_correction": {"approved_by", "approved_by_name", "evidence", "request_id"},
 }  # fmt: skip
+# What each response cost: its newest correction if it has one, else what was recorded.
+COST = ("COALESCE((SELECT c.corrected_usd FROM cost_correction c WHERE c.response_id = r.id "
+        "ORDER BY c.id DESC LIMIT 1), r.cost_usd)")  # fmt: skip
 VIEWS = {
     "answers": (
         "One row per lot item with the answer that counts for it, if there is one.",
@@ -120,7 +127,7 @@ VIEWS = {
         "o.slug AS order_slug, o.kind AS order_kind, li.item_key, li.sample_index, li.condition, "
         "s.route_model_id AS model, s.api_provider, s.inference_provider, s.precision, "
         "r.id AS response_id, r.response_text, r.reasoning_text, r.finish_reason, r.flags, "
-        "r.prompt_tokens, r.completion_tokens, r.cost_usd, r.served_model, r.started_at "
+        f"r.prompt_tokens, r.completion_tokens, {COST} AS cost_usd, r.served_model, r.started_at "
         "FROM lot_item li JOIN lot l ON l.id = li.lot_id JOIN orders o ON o.id = l.order_id "
         "JOIN protocol p ON p.id = o.protocol_id JOIN setup s ON s.id = o.setup_id "
         "LEFT JOIN response r ON r.id = COALESCE(li.source_response_id, (SELECT max(x.id) "
@@ -135,7 +142,7 @@ VIEWS = {
         "(SELECT count(*) FROM response r JOIN run u ON u.id = r.run_id WHERE u.lot_id = l.id) "
         "AS tries, (SELECT count(*) FROM response r JOIN run u ON u.id = r.run_id "
         "WHERE u.lot_id = l.id AND r.status = 'error') AS failed_tries, "
-        "(SELECT COALESCE(sum(r.cost_usd), 0) FROM response r JOIN run u ON u.id = r.run_id "
+        f"(SELECT COALESCE(sum({COST}), 0) FROM response r JOIN run u ON u.id = r.run_id "
         "WHERE u.lot_id = l.id) AS cost_usd FROM lot l JOIN orders o ON o.id = l.order_id "
         "JOIN protocol p ON p.id = o.protocol_id JOIN setup s ON s.id = o.setup_id"),
     ),
