@@ -167,44 +167,45 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
              works: list[_Work]) -> str | None:  # fmt: skip
     """Set the worst case of all of `works` aside and note them as in flight, or say why
     not. One transaction, holding the plan's row, so two runs under one plan cannot both
-    take the last of the ceiling."""
+    take the last of the ceiling.
+
+    What has been spent comes from running totals the database keeps as each response is
+    written (migration 0029), and what is set aside from the plan's runs. Neither grows
+    with the size of the lot, and all of it is read in one query. belt.ledger checks the
+    totals against the records."""
     amount = sum((w.worst for w in works), Decimal(0))
     tokens = sum(w.tokens for w in works)
     nbytes = sum(w.nbytes for w in works)
-    status, ceiling = conn.execute(
-        "SELECT status, ceiling_usd FROM plan WHERE id = %s FOR UPDATE", (plan_id,)
+    row = conn.execute(
+        "SELECT p.status, p.ceiling_usd, pl.allocation_usd, pl.state, pl.request_limit, "
+        "pl.token_limit, pl.storage_limit, pl.spent_usd, pl.used_tokens, pl.used_requests, "
+        "(SELECT COALESCE(sum(o.spent_usd), 0) FROM plan_lot o WHERE o.plan_id = p.id), "
+        "h.usd, h.lot_usd, h.lot_tokens, h.lot_bytes FROM plan p "
+        "LEFT JOIN plan_lot pl ON pl.plan_id = p.id AND pl.lot_id = %(lot)s "
+        "CROSS JOIN LATERAL (SELECT COALESCE(sum(r.reserved_usd), 0) AS usd, "
+        "COALESCE(sum(r.reserved_usd) FILTER (WHERE r.lot_id = %(lot)s), 0) AS lot_usd, "
+        "COALESCE(sum(r.reserved_tokens) FILTER (WHERE r.lot_id = %(lot)s), 0) AS lot_tokens, "
+        "COALESCE(sum(r.stored_bytes + r.reserved_bytes) FILTER (WHERE r.lot_id = %(lot)s), 0) "
+        "AS lot_bytes FROM run r WHERE r.plan_id = p.id) h "
+        "WHERE p.id = %(plan)s FOR UPDATE OF p",
+        {"plan": plan_id, "lot": lot_id},
     ).fetchone()
+    (status, ceiling, allocation, lot_state, request_limit, token_limit, storage_limit,
+     spent_lot, used_tokens, used_requests, spent_plan, held, held_lot, held_tokens,
+     taken_bytes) = row  # fmt: skip
     if status != "approved":
         conn.rollback()
         return f"plan_{status}"
-    (allocation, lot_state, request_limit, token_limit, storage_limit, spent_lot, used_tokens,
-     used_requests) = conn.execute(
-        "SELECT allocation_usd, state, request_limit, token_limit, storage_limit, spent_usd, "
-        "used_tokens, used_requests FROM plan_lot WHERE plan_id = %s AND lot_id = %s",
-        (plan_id, lot_id),
-    ).fetchone()  # fmt: skip
     if lot_state != "active":  # halted or paused by a person while this run was sending
         conn.rollback()
         return f"lot_{lot_state}"
-    # What has been spent comes from running totals the database keeps as each response
-    # is written (migration 0029), and what is set aside from the plan's runs. Neither
-    # grows with the size of the lot. belt.ledger checks the totals against the records.
-    spent_plan = conn.execute(
-        "SELECT COALESCE(sum(spent_usd), 0) FROM plan_lot WHERE plan_id = %s", (plan_id,)
-    ).fetchone()[0]
-    held = conn.execute(
-        "SELECT COALESCE(sum(reserved_usd), 0), "
-        "COALESCE(sum(reserved_usd) FILTER (WHERE lot_id = %s), 0), "
-        "COALESCE(sum(reserved_tokens) FILTER (WHERE lot_id = %s), 0) FROM run "
-        "WHERE plan_id = %s AND (reserved_usd <> 0 OR reserved_tokens <> 0)",
-        (lot_id, lot_id, plan_id),
-    ).fetchone()
-    if spent_lot + held[1] + amount > allocation:
+    if spent_lot + held_lot + amount > allocation:
         conn.rollback()
         return "stopped_allocation"
-    if spent_plan + held[0] + amount > ceiling:
+    if spent_plan + held + amount > ceiling:
         conn.rollback()
         return "stopped_ceiling"
+    places = 0
     if token_limit is not None:
         # A lot on the researcher's own hardware: bounded by requests and output tokens.
         # A try whose answer could not be read counts as the whole output limit; a clean
@@ -217,53 +218,57 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
             "unnest(%s::bigint[]) ON CONFLICT DO NOTHING",
             (plan_id, lot_id, [w.request_id for w in works]),
         ).rowcount
-        if used_tokens + held[2] + tokens > token_limit \
+        if used_tokens + held_tokens + tokens > token_limit \
                 or used_requests + places > request_limit:  # fmt: skip
             conn.rollback()  # gives the places back
             return "stopped_limit"
-        if places:
-            conn.execute("UPDATE plan_lot SET used_requests = used_requests + %s "
-                         "WHERE plan_id = %s AND lot_id = %s", (places, plan_id, lot_id))  # fmt: skip
-    if storage_limit is not None and nbytes:
+    if storage_limit is not None and nbytes and taken_bytes + nbytes > storage_limit:
         # Room for log probabilities and token ids, approved in bytes.
-        taken = conn.execute(
-            "SELECT COALESCE(sum(stored_bytes + reserved_bytes), 0) FROM run "
-            "WHERE plan_id = %s AND lot_id = %s", (plan_id, lot_id)).fetchone()[0]  # fmt: skip
-        if taken + nbytes > storage_limit:
-            conn.rollback()
-            return "stopped_storage"
+        conn.rollback()
+        return "stopped_storage"
+    counted = token_limit is not None
     conn.execute(
-        "UPDATE run SET reserved_usd = reserved_usd + %s, reserved_tokens = reserved_tokens + %s, "
-        "reserved_bytes = reserved_bytes + %s WHERE id = %s",
-        (amount, tokens if token_limit is not None else 0,
-         nbytes if storage_limit is not None else 0, run_id))  # fmt: skip
-    conn.cursor().executemany(
+        "WITH aside AS (UPDATE run SET reserved_usd = reserved_usd + %(usd)s, "
+        "reserved_tokens = reserved_tokens + %(tokens)s, "
+        "reserved_bytes = reserved_bytes + %(bytes)s WHERE id = %(run)s), "
+        "placed AS (UPDATE plan_lot SET used_requests = used_requests + %(places)s "
+        "WHERE plan_id = %(plan)s AND lot_id = %(lot)s AND %(places)s > 0) "
         "INSERT INTO in_flight (run_id, request_id, worst_usd, tokens, nbytes) "
-        "VALUES (%s, %s, %s, %s, %s)",
-        [(run_id, w.request_id, w.worst, w.tokens if token_limit is not None else 0,
-          w.nbytes if storage_limit is not None else 0) for w in works],
+        "SELECT %(run)s, * FROM unnest(%(ids)s::bigint[], %(worst)s::numeric[], "
+        "%(each_tokens)s::bigint[], %(each_bytes)s::bigint[])",
+        {"usd": amount, "tokens": tokens if counted else 0,
+         "bytes": nbytes if storage_limit is not None else 0, "run": run_id, "plan": plan_id,
+         "lot": lot_id, "places": places, "ids": [w.request_id for w in works],
+         "worst": [w.worst for w in works],
+         "each_tokens": [w.tokens if counted else 0 for w in works],
+         "each_bytes": [w.nbytes if storage_limit is not None else 0 for w in works]},
     )  # fmt: skip
     conn.commit()
     return None
 
 
-def _landed(conn: psycopg.Connection, run_id: int, works: list[_Work]) -> None:
-    """These are no longer out: give back exactly what was set aside for them. Does not
-    commit, so that it happens together with whatever is stored about them."""
-    rows = dict(conn.execute(
-        "DELETE FROM in_flight WHERE run_id = %s AND request_id = ANY(%s) "
-        "RETURNING request_id, ARRAY[worst_usd, tokens, nbytes]",
-        (run_id, [w.request_id for w in works]),
-    ).fetchall())  # fmt: skip
-    # A batch submitted before belt kept these rows has none: go by what is known now.
-    held = [rows.get(w.request_id, (w.worst, w.tokens, w.nbytes)) for w in works]
+def _landed(conn: psycopg.Connection, run_id: int, works: list[_Work], stored: int = 0) -> None:
+    """These are no longer out: give back exactly what was set aside for them, and add
+    what their log probabilities took. One statement. Does not commit, so that it happens
+    together with whatever is stored about them."""
     conn.execute(
-        "UPDATE run SET reserved_usd = GREATEST(reserved_usd - %s, 0), "
-        "reserved_tokens = GREATEST(reserved_tokens - %s, 0), "
-        "reserved_bytes = GREATEST(reserved_bytes - %s, 0) WHERE id = %s",
-        (sum(h[0] for h in held), int(sum(h[1] for h in held)),
-         int(sum(h[2] for h in held)), run_id),
-    )
+        "WITH gone AS (DELETE FROM in_flight WHERE run_id = %(run)s "
+        "AND request_id = ANY(%(ids)s) RETURNING request_id, worst_usd, tokens, nbytes), "
+        # A batch submitted before belt kept these rows has none: go by what is known now.
+        "known AS (SELECT * FROM unnest(%(ids)s::bigint[], %(worst)s::numeric[], "
+        "%(tokens)s::bigint[], %(bytes)s::bigint[]) AS k(request_id, worst_usd, tokens, nbytes)), "
+        "held AS (SELECT COALESCE(sum(COALESCE(g.worst_usd, k.worst_usd)), 0) AS usd, "
+        "COALESCE(sum(COALESCE(g.tokens, k.tokens)), 0) AS tokens, "
+        "COALESCE(sum(COALESCE(g.nbytes, k.nbytes)), 0) AS nbytes "
+        "FROM known k LEFT JOIN gone g USING (request_id)) "
+        "UPDATE run SET reserved_usd = GREATEST(reserved_usd - held.usd, 0), "
+        "reserved_tokens = GREATEST(reserved_tokens - held.tokens, 0), "
+        "reserved_bytes = GREATEST(reserved_bytes - held.nbytes, 0), "
+        "stored_bytes = stored_bytes + %(stored)s FROM held WHERE id = %(run)s",
+        {"run": run_id, "ids": [w.request_id for w in works], "worst": [w.worst for w in works],
+         "tokens": [w.tokens for w in works], "bytes": [w.nbytes for w in works],
+         "stored": stored},
+    )  # fmt: skip
 
 
 def _write_off(conn: psycopg.Connection, run_id: int) -> int:
@@ -437,14 +442,14 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
                      token_ids, json.dumps(prompt_ids), response_id))  # fmt: skip
         telemetry.tried(provider, mode, t["status"], t["cost_usd"])
     ok = bool(work.tries) and work.tries[-1]["status"] == "ok"
-    for lot_item_id in work.lot_item_ids:
+    if work.lot_item_ids:
         conn.execute(
             "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
-            "VALUES (%s, %s, %s, %s) ON CONFLICT (run_id, lot_item_id) DO UPDATE "
+            "SELECT %s, unnest(%s::bigint[]), %s, %s ON CONFLICT (run_id, lot_item_id) DO UPDATE "
             "SET outcome = EXCLUDED.outcome, response_id = EXCLUDED.response_id",
-            (run_id, lot_item_id, "ok" if ok else "error", response_id),
+            (run_id, work.lot_item_ids, "ok" if ok else "error", response_id),
         )
-    _landed(conn, run_id, [work])
+    _landed(conn, run_id, [work], stored)
     if work.tokens and not any(t["status"] == "ok" or t.get("cost_source") for t in work.tries):
         # Refused cleanly every time: it was never carried out, so it gives its place back,
         # unless an earlier send of it under this plan counted for something.
@@ -459,9 +464,6 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
         if freed:
             conn.execute("UPDATE plan_lot SET used_requests = used_requests - 1 "
                          "WHERE plan_id = %s AND lot_id = %s", freed)  # fmt: skip
-    if stored:  # what its log probabilities and token ids really took
-        conn.execute("UPDATE run SET stored_bytes = stored_bytes + %s WHERE id = %s",
-                     (stored, run_id))  # fmt: skip
     conn.commit()
     return ok
 
@@ -740,15 +742,11 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
         (lot_id,),
     ).fetchall()
     todo: dict[int, _Work] = {}
-    cached = 0
+    cached, already = 0, []  # items answered before this run, noted in one statement below
     via = providers.get(ctx["setup"]["api_provider"])
     for lot_item_id, request_id, body, seed, answered_by in project_wide:
         if answered_by is not None:
-            conn.execute(
-                "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
-                "VALUES (%s, %s, 'cached', %s) ON CONFLICT DO NOTHING",
-                (run_id, lot_item_id, answered_by),
-            )
+            already.append((lot_item_id, answered_by))
             cached += 1
         elif request_id in todo:
             todo[request_id].lot_item_ids.append(lot_item_id)
@@ -761,6 +759,13 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
                 ctx["limit"] if ctx.get("own") else 0,
                 captures.per_request(ctx["lot_params"], ctx["limit"],
                                      via.input_tokens_at_most(body)))  # fmt: skip
+    if already:
+        conn.execute(
+            "INSERT INTO run_item (run_id, lot_item_id, outcome, response_id) "
+            "SELECT %s, i, 'cached', r FROM unnest(%s::bigint[], %s::bigint[]) AS a(i, r) "
+            "ON CONFLICT DO NOTHING",
+            (run_id, [a[0] for a in already], [a[1] for a in already]),
+        )
     conn.commit()
     # Where this lot's log probabilities and token ids go, as its plan says.
     store, project, project_id = conn.execute(
