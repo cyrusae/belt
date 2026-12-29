@@ -15,7 +15,16 @@ Either way they are kept in a compact layout: one list of tokens and one of numb
 place of an object per token and per alternative. `expand` gives back exactly what the
 provider sent.
 
+A capture file is study data that cost money to produce, so it should not exist in one
+place only. With BELT_CAPTURE_BACKUP set, belt copies each finished file to a second
+place, reads the copy back to check its hash, and records the copy as another location
+of the same artifact. The destination is a directory (a second disk) or anything rclone
+can reach, written the way rclone writes it (`drive:belt-captures`). A file missing from
+the capture directory is fetched back from its copy when it is next read.
+
     uv run python -m belt.captures register     (files a stopped belt left unregistered)
+    uv run python -m belt.captures backup       (copy what has no checked copy yet)
+    uv run python -m belt.captures status       (how many files, how many copied)
 """
 
 from __future__ import annotations
@@ -25,6 +34,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -268,6 +278,142 @@ def register_orphans(conn: psycopg.Connection, root: Path | None = None) -> int:
     return done
 
 
+# ---- a second copy --------------------------------------------------------------------------
+
+RCLONE_S = 3600  # the longest one copy or one read-back may take
+
+
+class BackupFailed(RuntimeError):
+    pass
+
+
+def destination() -> str | None:
+    return (os.environ.get("BELT_CAPTURE_BACKUP") or "").rstrip("/") or None
+
+
+def _is_directory(dest: str) -> bool:
+    return dest.startswith("/")
+
+
+def _rclone(*args: str) -> str:
+    """Run rclone and return what it printed. Its settings come from the environment
+    (RCLONE_CONFIG, or RCLONE_CONFIG_<NAME>_... for a remote defined there)."""
+    try:
+        done = subprocess.run(["rclone", "--cache-dir", "/tmp/rclone", *args], check=False,
+                              capture_output=True, text=True, timeout=RCLONE_S)  # fmt: skip
+    except FileNotFoundError as error:
+        raise BackupFailed("rclone is not installed where belt runs.") from error
+    except subprocess.TimeoutExpired as error:
+        raise BackupFailed(f"rclone took longer than {RCLONE_S} seconds.") from error
+    if done.returncode != 0:
+        raise BackupFailed(f"rclone exited with {done.returncode}: {done.stderr.strip()[-300:]}")
+    return done.stdout
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _copy_out(source: Path, dest: str, relative: str) -> str:
+    """Copy one file to the destination and return the hash of the copy as it reads back
+    from there. The copy is never trusted on the strength of having been written."""
+    if _is_directory(dest):
+        target = Path(dest) / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(target.name + ".partial")
+        shutil.copyfile(source, partial)
+        os.replace(partial, target)
+        return _sha256(target)
+    _rclone("copyto", "--immutable", str(source), f"{dest}/{relative}")
+    # Download it and hash what comes back: works on every kind of remote.
+    printed = _rclone("hashsum", "sha256", "--download", f"{dest}/{relative}")
+    return printed.split()[0].lower() if printed.split() else ""
+
+
+def backup(conn: psycopg.Connection, root: Path | None = None, dest: str | None = None,
+           limit: int = 50) -> dict:  # fmt: skip
+    """Copy capture files that have no checked copy at the destination, oldest first.
+    Returns how many were copied and what went wrong, if anything. A file whose copy does
+    not read back with the right hash is not recorded, and is tried again next time."""
+    root, dest = root or directory(), dest or destination()
+    if root is None or dest is None:
+        return {"copied": 0, "failed": [], "note": "no capture directory or no destination"}
+    rows = conn.execute(
+        "SELECT a.id, a.sha256, loc.uri FROM artifact a JOIN artifact_location loc "
+        "ON loc.artifact_id = a.id AND loc.uri LIKE 'capture://%%' AND loc.gone_at IS NULL "
+        "WHERE NOT EXISTS (SELECT 1 FROM artifact_location b WHERE b.artifact_id = a.id "
+        "AND b.uri = %s || '/' || substr(loc.uri, 11) AND b.verified_at IS NOT NULL "
+        "AND b.gone_at IS NULL) ORDER BY a.id LIMIT %s",
+        ("backup:" + dest, limit),
+    ).fetchall()
+    copied, failed = 0, []
+    for artifact_id, sha256, uri in rows:
+        relative = uri.removeprefix("capture://")
+        try:
+            if not (root / relative).is_file():
+                raise BackupFailed("the file is not in the capture directory")
+            seen = _copy_out(root / relative, dest, relative)
+            if seen != sha256:
+                raise BackupFailed(f"the copy reads back as {seen[:12] or 'nothing'}, "
+                                   f"not {sha256[:12]}")  # fmt: skip
+        except (BackupFailed, OSError) as error:
+            failed.append({"file": relative, "why": str(error)[:300]})
+            continue
+        conn.execute(
+            "INSERT INTO artifact_location (artifact_id, uri, checkable, verified_at) "
+            "VALUES (%s, %s, true, now()) ON CONFLICT (artifact_id, uri) "
+            "DO UPDATE SET verified_at = now(), gone_at = NULL",
+            (artifact_id, f"backup:{dest}/{relative}"))  # fmt: skip
+        conn.commit()
+        copied += 1
+    return {"copied": copied, "failed": failed}
+
+
+def status(conn: psycopg.Connection) -> dict:
+    """How many capture files there are and how many have a checked copy somewhere else."""
+    files, copied, size = conn.execute(
+        "SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM artifact_location b "
+        "WHERE b.artifact_id = a.id AND b.uri LIKE 'backup:%%' AND b.verified_at IS NOT NULL "
+        "AND b.gone_at IS NULL)), COALESCE(sum(a.bytes), 0) FROM artifact a "
+        "WHERE EXISTS (SELECT 1 FROM artifact_location loc WHERE loc.artifact_id = a.id "
+        "AND loc.uri LIKE 'capture://%%')"
+    ).fetchone()
+    return {"files": files, "with_a_checked_copy": copied, "only_copy": files - copied,
+            "bytes": int(size), "destination": destination()}  # fmt: skip
+
+
+def restore(conn: psycopg.Connection, relative: str, root: Path) -> bool:
+    """Bring a capture file back from its copy, if it has one that still has the right
+    hash. True if the file is in the capture directory afterwards."""
+    row = conn.execute(
+        "SELECT a.sha256, b.uri FROM artifact a JOIN artifact_location loc "
+        "ON loc.artifact_id = a.id AND loc.uri = %s JOIN artifact_location b "
+        "ON b.artifact_id = a.id AND b.uri LIKE 'backup:%%' AND b.gone_at IS NULL "
+        "ORDER BY b.verified_at DESC NULLS LAST LIMIT 1", ("capture://" + relative,)).fetchone()  # fmt: skip
+    if row is None:
+        return False
+    sha256, kept = row[0], row[1].removeprefix("backup:")
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".restoring")
+    try:
+        if _is_directory(kept):
+            shutil.copyfile(kept, partial)
+        else:
+            _rclone("copyto", kept, str(partial))
+        if _sha256(partial) != sha256:
+            raise BackupFailed("the copy no longer has the hash that was recorded")
+    except (BackupFailed, OSError):
+        partial.unlink(missing_ok=True)
+        return False
+    os.replace(partial, target)
+    return True
+
+
 def read(conn: psycopg.Connection, response_id: int, root: Path | None = None) -> dict | None:
     """A response's captures from wherever they are kept, as the provider sent them."""
     row = conn.execute(
@@ -282,6 +428,9 @@ def read(conn: psycopg.Connection, response_id: int, root: Path | None = None) -
         if root is None:
             raise FileNotFoundError("BELT_CAPTURE_DIR is not set, so the capture files "
                                     "cannot be read here.")  # fmt: skip
+        if not (root / pointer["file"]).is_file() and not restore(conn, pointer["file"], root):
+            raise FileNotFoundError(f"{pointer['file']} is not in the capture directory and "
+                                    "has no usable copy.")  # fmt: skip
         with gzip.open(root / pointer["file"], "rb") as f:
             for n, line in enumerate(f, 1):
                 if n == pointer["line"]:
@@ -300,12 +449,27 @@ def read(conn: psycopg.Connection, response_id: int, root: Path | None = None) -
 
 
 def main(argv: list[str] | None = None) -> int:
-    if (sys.argv[1:] if argv is None else argv) != ["register"]:
-        print("usage: python -m belt.captures register")
+    args = sys.argv[1:] if argv is None else argv
+    if args not in (["register"], ["backup"], ["status"]):
+        print("usage: python -m belt.captures register | backup | status")
         return 1
     with db.connect() as conn:
-        print(f"registered {register_orphans(conn)} capture file(s)")
-    return 0
+        if args == ["register"]:
+            print(f"registered {register_orphans(conn)} capture file(s)")
+            return 0
+        if args == ["backup"]:
+            if destination() is None:
+                print("BELT_CAPTURE_BACKUP is not set, so there is nowhere to copy to.")
+                return 1
+            done = backup(conn, limit=10**6)
+            print(f"copied {done['copied']} file(s)")
+            for f in done["failed"]:
+                print(f"  not copied: {f['file']}: {f['why']}")
+        s = status(conn)
+        print(f"{s['files']} capture file(s), {human(s['bytes'])}; {s['with_a_checked_copy']} "
+              f"with a checked copy, {s['only_copy']} in one place only; "
+              f"destination: {s['destination'] or 'none set'}")  # fmt: skip
+        return 1 if args == ["backup"] and done["failed"] else 0
 
 
 if __name__ == "__main__":

@@ -5,6 +5,11 @@ COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
     PYTHONUNBUFFERED=1 PATH="/app/.venv/bin:$PATH"
 
+# rclone copies capture files to a second place (src/belt/captures.py). Unused unless
+# BELT_CAPTURE_BACKUP names somewhere that is not a directory.
+RUN apt-get update && apt-get install -y --no-install-recommends rclone ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 # Dependencies first, so code edits reuse this layer from the builder's cache.
 # LICENSE and NOTICE are named in pyproject.toml, so the build needs them.
