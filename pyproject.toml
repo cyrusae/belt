@@ -26,6 +26,9 @@ otel = [
     "opentelemetry-instrumentation-fastapi>=0.67b2",
     "opentelemetry-instrumentation-psycopg>=0.67b2",
 ]
+hf = [
+    "huggingface-hub>=2.8.0",
+]
 
 [build-system]
 requires = ["uv_build>=0.11,<0.12"]

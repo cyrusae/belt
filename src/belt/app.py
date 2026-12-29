@@ -117,6 +117,11 @@ def backup_once() -> dict:
         return captures.backup(conn)
 
 
+def make_room_once() -> dict:
+    with telemetry.quiet(), db.connect() as conn:
+        return captures.make_room(conn)
+
+
 async def _backup_loop() -> None:
     while True:
         try:
@@ -125,6 +130,13 @@ async def _backup_loop() -> None:
                 log.info("copied %s capture file(s) to the backup", done["copied"])
             for failed in done["failed"]:
                 log.warning("capture file %s was not copied: %s", failed["file"], failed["why"])
+            room = await asyncio.to_thread(make_room_once)
+            if room["removed"]:
+                log.info("removed %s copied capture file(s) from the volume, %s bytes",
+                         room["removed"], room["freed_bytes"])  # fmt: skip
+            if room.get("still_too_full"):
+                log.warning("the capture volume is fuller than it should be and nothing "
+                            "more may be removed from it yet")  # fmt: skip
         except Exception:
             log.exception("copying capture files failed")
         await asyncio.sleep(BACKUP_CHECK_S)

@@ -531,3 +531,57 @@ esac
     monkeypatch.setenv("PATH", "/nonexistent")
     monkeypatch.setenv("BELT_CAPTURE_BACKUP", "other:place")
     assert "rclone is not installed" in captures.backup(conn)["failed"][0]["why"]
+
+
+def test_a_full_volume_gives_up_only_files_that_are_copied_finished_and_idle(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    _, parts, ids = files_run(conn, world, monkeypatch, tmp_path)
+    full = lambda: 0.9
+    old = __import__("time").time() + 30 * 86400  # as if a month had passed
+    # Full, but nothing is copied: nothing may go.
+    assert captures.make_room(conn, fullness=full, now=old) == {
+        "removed": 0, "freed_bytes": 0, "still_too_full": True}  # fmt: skip
+    first, second = tmp_path / "one", tmp_path / "two"
+    monkeypatch.setenv("BELT_CAPTURE_BACKUP", f"{first}, {second}")
+    assert captures.backup(conn)["copied"] == len(parts) * 2  # a copy in each place
+    # Copied, but written moments ago: still in use.
+    assert captures.make_room(conn, fullness=full)["removed"] == 0
+    # Not full: nothing goes, however old.
+    assert captures.make_room(conn, fullness=lambda: 0.5, now=old)["removed"] == 0
+    # Two copies are asked for and one place has lost its copy: stays.
+    monkeypatch.setattr(captures, "COPIES_NEEDED", 2)
+    conn.execute("UPDATE artifact_location SET gone_at = now() WHERE uri LIKE %s",
+                 (f"backup:{second}%",))  # fmt: skip
+    conn.commit()
+    assert captures.make_room(conn, fullness=full, now=old)["removed"] == 0
+    monkeypatch.setattr(captures, "COPIES_NEEDED", 1)
+
+    # Full, copied, finished and idle: the oldest go until there is room.
+    left = iter([0.9, 0.9, 0.6])
+    done = captures.make_room(conn, fullness=lambda: next(left, 0.6), now=old)
+    assert done["removed"] == 1 and done["freed_bytes"] > 0 and not done["still_too_full"]
+    assert not parts[0].exists() and parts[1].exists()
+    said = captures.status(conn)
+    assert said["kept_here"] == len(parts) - 1 and said["only_copy"] == 0
+    # Reading it brings it back, and it then counts as in use again.
+    assert captures.read(conn, ids[0])["logprobs"] == LP and parts[0].exists()
+    assert captures.status(conn)["kept_here"] == len(parts)
+    assert captures.make_room(conn, fullness=full)["removed"] == 0
+    assert captures.main(["make-room"]) == 0
+
+
+def test_a_lot_still_being_worked_on_keeps_its_files(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    root = tmp_path / "captures"
+    monkeypatch.setenv("BELT_CAPTURE_DIR", str(root))
+    monkeypatch.setenv("BELT_CAPTURE_BACKUP", str(tmp_path / "one"))
+    lot_id = capture_lot(conn, "lp", n=3)
+    each = captures.per_request({"logprobs": True, "top_logprobs": 3, "return_token_ids": True},
+                                40, vllm.input_tokens_at_most(
+                                    {"messages": [{"role": "user", "content": "Describe 0."}]}))  # fmt: skip
+    approve(conn, world, [{"lot_id": lot_id, "store_captures": "files",
+                           "storage_limit_bytes": each}])  # fmt: skip
+    with Hostile("ok", good=capturing()) as server:
+        register(conn, server)
+        assert go(lot_id, world)["state"] == "stopped_storage"  # one answered; not sealed
+    assert captures.backup(conn)["copied"] == 1
+    old = __import__("time").time() + 30 * 86400
+    assert captures.make_room(conn, fullness=lambda: 0.9, now=old)["removed"] == 0
