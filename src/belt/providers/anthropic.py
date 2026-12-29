@@ -88,6 +88,13 @@ def check_setup(setup: dict) -> dict:
     return {"backend": f"anthropic-version {version}"}
 
 
+def check_params(params: dict) -> None:
+    """Refuse lot parameters that cannot be sent as written. Raises ValueError."""
+    for key in ("logprobs", "top_logprobs", "return_token_ids"):
+        if key in params:
+            raise ValueError(f"'{key}' is not something the Messages API offers.")
+
+
 def _blocks(content) -> list[dict] | str | None:
     """Message content as Anthropic takes it: text, or a list of text blocks."""
     if isinstance(content, str):

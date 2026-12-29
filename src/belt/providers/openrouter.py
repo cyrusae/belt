@@ -36,6 +36,22 @@ def check_setup(setup: dict) -> dict:
     return {}
 
 
+def check_params(params: dict) -> None:
+    """Refuse lot parameters that cannot be sent as written. Raises ValueError."""
+    _check_capture(params)
+
+
+def _check_capture(params: dict, most: int = 20) -> None:
+    if "logprobs" in params and type(params["logprobs"]) is not bool:
+        raise ValueError("'logprobs' is true or false.")
+    top = params.get("top_logprobs")
+    if top is not None:
+        if type(top) is not int or not 0 <= top <= most:
+            raise ValueError(f"'top_logprobs' is a whole number from 0 to {most}.")
+        if top and not params.get("logprobs"):
+            raise ValueError("'top_logprobs' needs 'logprobs': true.")
+
+
 def unsendable(request_body: dict) -> str | None:
     """Why this request cannot be sent as it is, or None. OpenRouter takes what belt stores."""
     return None
@@ -168,6 +184,18 @@ def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dic
     out["finish_reason"] = finish[:60] if isinstance(finish, str) else None
     if out["finish_reason"] == "error":
         return fail("the provider stopped with finish_reason 'error'")
+
+    # Log probabilities and token ids, where the request asked for them and the route gave
+    # them. Kept in columns of their own; the runner takes them out of the stored raw answer.
+    given = choice.get("logprobs")
+    if isinstance(given, dict) and isinstance(given.get("content"), list) and given["content"]:
+        out["logprobs"] = given["content"]
+    ids = choice.get("token_ids")
+    if isinstance(ids, list) and ids and all(type(i) is int and 0 <= i < 2**31 for i in ids):
+        out["token_ids"] = ids
+    ids = body.get("prompt_token_ids")
+    if isinstance(ids, list) and ids and all(type(i) is int and 0 <= i < 2**31 for i in ids):
+        out["prompt_token_ids"] = ids
 
     reasoning = message.get("reasoning") or message.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:

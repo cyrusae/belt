@@ -234,3 +234,52 @@ def test_the_limits_hold(conn, world):  # noqa: F811
         third = go(lot_id)
         assert (third["state"], third["ok"], third["not_sent"]) == ("stopped_limit", 1, 1)
         assert len([1 for _, path, _ in server.requests if path == vllm.PATH]) == 3
+
+
+def test_log_probabilities_and_token_ids_are_asked_for_and_kept(conn, world):  # noqa: F811
+    lp = [{"token": "She", "logprob": -0.1, "bytes": [83, 104, 101],
+           "top_logprobs": [{"token": "She", "logprob": -0.1, "bytes": [83, 104, 101]},
+                            {"token": "He", "logprob": -2.4, "bytes": [72, 101]}]},
+          {"token": " is", "logprob": -0.02, "bytes": [32, 105, 115], "top_logprobs": []}]  # fmt: skip
+    plain = serving()
+
+    def good(path: str) -> bytes:
+        body = json.loads(plain(path))
+        if path == vllm.PATH:
+            body["prompt_token_ids"] = [151644, 872, 198]
+            body["choices"][0].update(logprobs={"content": lp}, token_ids=[7566, 374])
+        return json.dumps(body).encode()
+
+    asking = {"max_tokens": 50, "logprobs": True, "top_logprobs": 2, "return_token_ids": True}
+    items = [{"item_key": "day", "messages": [{"role": "user", "content": "Describe day."}]}]
+    for bad, why in (({"top_logprobs": 2}, "needs 'logprobs'"), ({"top_logprobs": 50}, "0 to 20"),
+                     ({"logprobs": 1}, "true or false"),
+                     ({"return_tokens_as_token_ids": True}, "may not set")):  # fmt: skip
+        with pytest.raises(approvals.NotAllowed, match=why):
+            submit.submit_lot(conn, "trial", "scratch", "lp", SETUP, items,
+                              {"max_tokens": 50, **bad})  # fmt: skip
+    lot_id = submit.submit_lot(conn, "trial", "scratch", "lp", SETUP, items, asking)["lot_id"]
+    approve(conn, world, [{"lot_id": lot_id}])
+    with Hostile("ok", good=good) as server:
+        register(conn, server)
+        assert go(lot_id)["ok"] == 1
+        sent = json.loads(next(b for _, path, b in server.requests if path == vllm.PATH))
+    assert (sent["logprobs"], sent["top_logprobs"], sent["return_token_ids"]) == (True, 2, True)
+    kept, ids, extra = conn.execute("SELECT logprobs, token_ids, extra FROM response").fetchone()
+    assert kept == lp and ids == [7566, 374] and extra["prompt_token_ids"] == [151644, 872, 198]
+    assert extra["flags"] == []
+    # Stored once: the raw answer points at the columns.
+    assert extra["raw"]["choices"][0]["logprobs"] == runner.MOVED
+    assert extra["raw"]["choices"][0]["token_ids"] == runner.MOVED
+    assert "151644" not in json.dumps(extra["raw"])
+
+    # Asked for and not given is said on the response, and is still an answer.
+    other = submit.submit_lot(conn, "trial", "scratch", "lp2", SETUP, [
+        {"item_key": "night", "messages": [{"role": "user", "content": "Describe night."}]}],
+        asking)["lot_id"]  # fmt: skip
+    approve(conn, world, [{"lot_id": other}])
+    with Hostile("ok", good=plain) as server:
+        register(conn, server)
+        assert go(other)["ok"] == 1
+    assert conn.execute("SELECT extra->'flags', logprobs FROM response ORDER BY id DESC LIMIT 1"
+                        ).fetchone() == (["logprobs_not_returned", "token_ids_not_returned"], None)  # fmt: skip
