@@ -171,57 +171,59 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
     amount = sum((w.worst for w in works), Decimal(0))
     tokens = sum(w.tokens for w in works)
     nbytes = sum(w.nbytes for w in works)
-    each = works[0].tokens
     status, ceiling = conn.execute(
         "SELECT status, ceiling_usd FROM plan WHERE id = %s FOR UPDATE", (plan_id,)
     ).fetchone()
     if status != "approved":
         conn.rollback()
         return f"plan_{status}"
-    allocation, lot_state, request_limit, token_limit, storage_limit = conn.execute(
-        "SELECT allocation_usd, state, request_limit, token_limit, storage_limit FROM plan_lot "
-        "WHERE plan_id = %s AND lot_id = %s",
+    (allocation, lot_state, request_limit, token_limit, storage_limit, spent_lot, used_tokens,
+     used_requests) = conn.execute(
+        "SELECT allocation_usd, state, request_limit, token_limit, storage_limit, spent_usd, "
+        "used_tokens, used_requests FROM plan_lot WHERE plan_id = %s AND lot_id = %s",
         (plan_id, lot_id),
-    ).fetchone()
+    ).fetchone()  # fmt: skip
     if lot_state != "active":  # halted or paused by a person while this run was sending
         conn.rollback()
         return f"lot_{lot_state}"
-    rows = conn.execute(
-        "SELECT r.lot_id, COALESCE((SELECT sum(cost_now(x)) FROM response x "
-        "WHERE x.run_id = r.id), 0)::numeric + r.reserved_usd FROM run r WHERE r.plan_id = %s",
-        (plan_id,),
-    ).fetchall()
-    in_plan = sum((Decimal(v) for _, v in rows), Decimal(0))
-    in_lot = sum((Decimal(v) for owner, v in rows if owner == lot_id), Decimal(0))
-    if in_lot + amount > allocation:
+    # What has been spent comes from running totals the database keeps as each response
+    # is written (migration 0029), and what is set aside from the plan's runs. Neither
+    # grows with the size of the lot. belt.ledger checks the totals against the records.
+    spent_plan = conn.execute(
+        "SELECT COALESCE(sum(spent_usd), 0) FROM plan_lot WHERE plan_id = %s", (plan_id,)
+    ).fetchone()[0]
+    held = conn.execute(
+        "SELECT COALESCE(sum(reserved_usd), 0), "
+        "COALESCE(sum(reserved_usd) FILTER (WHERE lot_id = %s), 0), "
+        "COALESCE(sum(reserved_tokens) FILTER (WHERE lot_id = %s), 0) FROM run "
+        "WHERE plan_id = %s AND (reserved_usd <> 0 OR reserved_tokens <> 0)",
+        (lot_id, lot_id, plan_id),
+    ).fetchone()
+    if spent_lot + held[1] + amount > allocation:
         conn.rollback()
         return "stopped_allocation"
-    if in_plan + amount > ceiling:
+    if spent_plan + held[0] + amount > ceiling:
         conn.rollback()
         return "stopped_ceiling"
     if token_limit is not None:
         # A lot on the researcher's own hardware: bounded by requests and output tokens.
         # A try whose answer could not be read counts as the whole output limit; a clean
-        # refusal counts as nothing. A request lost when belt was stopped keeps its place in
-        # the count, and sending it again takes that same place; its tokens count each time.
-        used_tokens, used_requests = conn.execute(
-            "SELECT COALESCE(sum(CASE WHEN x.completion_tokens IS NOT NULL "
-            "THEN x.completion_tokens WHEN x.cost_source LIKE 'assumed worst case%%' THEN %s "
-            "ELSE 0 END), 0), count(DISTINCT x.request_id) FILTER (WHERE x.status = 'ok' "
-            "OR (x.cost_source IS NOT NULL AND NOT (x.extra->'flags' @> '[\"belt_stopped\"]' "
-            "AND (x.request_id = ANY(%s) OR x.request_id IN (SELECT f.request_id FROM in_flight f "
-            "JOIN run o ON o.id = f.run_id WHERE o.plan_id = r.plan_id AND o.lot_id = r.lot_id))))) "
-            "FROM run r JOIN response x ON x.run_id = r.id WHERE r.plan_id = %s AND r.lot_id = %s",
-            (each, [w.request_id for w in works], plan_id, lot_id),
-        ).fetchone()
-        flying = conn.execute(
-            "SELECT COALESCE(sum(reserved_tokens), 0) FROM run WHERE plan_id = %s AND lot_id = %s",
-            (plan_id, lot_id),
-        ).fetchone()[0]
-        if used_tokens + flying + tokens > token_limit \
-                or used_requests + (flying // each if each else 0) + len(works) > request_limit:  # fmt: skip
-            conn.rollback()
+        # refusal counts as nothing. A request has one place among those the lot may send:
+        # taken when it is first sent, and kept if the send counted for anything, so a
+        # request lost when belt was stopped is sent again in the place it already has.
+        # Its tokens count each time.
+        places = conn.execute(
+            "INSERT INTO lot_place (plan_id, lot_id, request_id) SELECT %s, %s, "
+            "unnest(%s::bigint[]) ON CONFLICT DO NOTHING",
+            (plan_id, lot_id, [w.request_id for w in works]),
+        ).rowcount
+        if used_tokens + held[2] + tokens > token_limit \
+                or used_requests + places > request_limit:  # fmt: skip
+            conn.rollback()  # gives the places back
             return "stopped_limit"
+        if places:
+            conn.execute("UPDATE plan_lot SET used_requests = used_requests + %s "
+                         "WHERE plan_id = %s AND lot_id = %s", (places, plan_id, lot_id))  # fmt: skip
     if storage_limit is not None and nbytes:
         # Room for log probabilities and token ids, approved in bytes.
         taken = conn.execute(
@@ -289,6 +291,44 @@ def _write_off(conn: psycopg.Connection, run_id: int) -> int:
         "WHERE id = %(run)s) SELECT count(*) FROM lost",
         {"run": run_id},
     ).fetchone()[0]
+
+
+def _check_totals(conn: psycopg.Connection, bot: Bot | None, plan_id: int) -> None:
+    """Add this plan's records up the long way and compare them with the running totals
+    the budget check reads. They can only differ through a bug. If they do, the plan is
+    paused and a notice is owed: a total that reads low could let a lot overspend."""
+    from belt import ledger
+
+    wrong = ledger.check(conn, plan_id)
+    conn.rollback()
+    if not wrong:
+        return
+    log.error("plan %s: running totals disagree with the records: %s", plan_id, wrong)
+    told = "; ".join(
+        f"lot {w['lot_id']}: spent {w['spent_usd'][0]} kept against {w['spent_usd'][1]} recorded"
+        for w in wrong[:3])  # fmt: skip
+    plan_hash = conn.execute(
+        "UPDATE plan SET status = 'paused', pause_note = %s WHERE id = %s "
+        "AND status = 'approved' RETURNING content_hash",
+        (("belt's running totals disagree with its records. Run `python -m belt.ledger "
+          "repair`, then resume."), plan_id)).fetchone()  # fmt: skip
+    if plan_hash:
+        outbox.owe_notice(conn, plan_id, {
+            "request_id": f"l{plan_id}-{uuid.uuid4().hex[:12]}", "content_hash": plan_hash[0],
+            "title": f"Plan {plan_id} paused: belt's totals disagree with its records"[:100],
+            "status": "paused", "tone": "bad", "requester": [],
+            "sections": [
+                {"provenance": "computed", "title": "What happened",
+                 "text": "belt keeps running totals of what each lot has spent, so the check "
+                         "before each request is quick. They no longer match what the "
+                         f"responses add up to ({told}). That should not be possible and "
+                         "means a bug in belt."[:900]},
+                {"provenance": "computed", "title": "Effect",
+                 "text": "Nothing more is sent under this plan. The responses are the record "
+                         "and are untouched. `python -m belt.ledger repair` sets the totals to "
+                         "what the records say; then Resume."}]})  # fmt: skip
+    conn.commit()
+    deliver_owed(conn, bot)
 
 
 def _close_dead(conn: psycopg.Connection, run_id: int) -> int:
@@ -405,6 +445,20 @@ def _record(conn: psycopg.Connection, run_id: int, work: _Work, mode: str = "syn
             (run_id, lot_item_id, "ok" if ok else "error", response_id),
         )
     _landed(conn, run_id, [work])
+    if work.tokens and not any(t["status"] == "ok" or t.get("cost_source") for t in work.tries):
+        # Refused cleanly every time: it was never carried out, so it gives its place back,
+        # unless an earlier send of it under this plan counted for something.
+        freed = conn.execute(
+            "DELETE FROM lot_place p USING run u WHERE u.id = %s AND p.plan_id = u.plan_id "
+            "AND p.lot_id = u.lot_id AND p.request_id = %s AND NOT EXISTS (SELECT 1 "
+            "FROM response x JOIN run o ON o.id = x.run_id WHERE x.request_id = p.request_id "
+            "AND o.plan_id = p.plan_id AND o.lot_id = p.lot_id "
+            "AND (x.status = 'ok' OR x.cost_source IS NOT NULL)) RETURNING p.plan_id, p.lot_id",
+            (run_id, work.request_id),
+        ).fetchone()
+        if freed:
+            conn.execute("UPDATE plan_lot SET used_requests = used_requests - 1 "
+                         "WHERE plan_id = %s AND lot_id = %s", freed)  # fmt: skip
     if stored:  # what its log probabilities and token ids really took
         conn.execute("UPDATE run SET stored_bytes = stored_bytes + %s WHERE id = %s",
                      (stored, run_id))  # fmt: skip
@@ -779,6 +833,7 @@ def _carry_out(conn, run_id: int, lot_id: int, bot: Bot | None, s: Settings, ctx
             (ctx["hourly_usd"], ctx["hourly_usd"], run_id),
         ).fetchone()[0]
     conn.commit()
+    _check_totals(conn, bot, plan_id)
     sealed = complete and checkpoints.seal_if_complete(conn, lot_id, run_id)
     summary = {"run_id": run_id, "lot_id": lot_id, "plan_id": plan_id,
                "state": stop or "finished", "status": "completed" if complete else "incomplete",
