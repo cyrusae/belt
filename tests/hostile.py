@@ -560,6 +560,9 @@ class BatchProvider:
         self.polls_before_done, self.cost, self.final = polls_before_done, cost, final
         self.spoil, self.max_requests = spoil or (lambda path, n: None), max_requests
         self.batches: dict[str, list[dict]] = {}
+        # What the list endpoint says of each batch, and batches put there by someone else.
+        self.listing: dict[str, dict] = {}
+        self.list_status: str | None = None  # None: whatever the batch has reached
         self.polls: dict[str, int] = {}
         self.results: dict[str, list] = {}
         self.server: Hostile | None = None
@@ -582,12 +585,22 @@ class BatchProvider:
 
     def _good(self, path: str) -> bytes:
         path, _, query = path.partition("?")
+        if path == "/batches" and "created_after" in query:
+            data = [{"id": i, "object": "batch", "results": None, **meta,
+                     "status": meta.get("status") or self.list_status or self.final}
+                    for i, meta in reversed(self.listing.items())]  # fmt: skip
+            return json.dumps({"object": "list", "data": data, "has_more": False,
+                               "first_id": data[0]["id"] if data else None,
+                               "last_id": data[-1]["id"] if data else None}).encode()  # fmt: skip
         if path == "/batches":
             sent = self._submitted()
             if self.max_requests is not None and len(sent["requests"]) > self.max_requests:
                 return b"{}"  # refused as too large; no batch is made
             batch_id = f"batch_{len(self.batches) + 1}"
             self.batches[batch_id] = sent["requests"]
+            self.listing[batch_id] = {"model": sent["model"], "created_at": int(time.time()),
+                                      "request_counts": {"total": len(sent["requests"]),
+                                                         "completed": 0, "failed": 0}}  # fmt: skip
             return json.dumps({"id": batch_id, "status": "validating"}).encode()
         batch_id = path.split("/")[2]
         if path.endswith("/results"):

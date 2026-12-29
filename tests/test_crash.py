@@ -148,12 +148,16 @@ def test_a_batch_whose_id_was_never_kept_still_counts(conn, world):  # noqa: F81
         wait_until_dead(conn, lot_id)
         holding.open.set()
         done = go(server, lot_id, batch_poll_s=0.01)
-    assert (done["state"], done["requests_sent"]) == ("stopped_allocation", 0)
-    assert recorded(conn) == WORST * 3
+    # The provider had taken the batch. belt finds it and collects it: nothing is sent a
+    # second time and the real cost replaces the worst case.
+    assert (done["state"], done["ok"], done["error"]) == ("finished", 3, 0)
+    assert len(fake.batches) == 1 and count(conn, "SELECT count(*) FROM in_flight") == 0
+    assert count(conn, "SELECT reserved_usd FROM run") == 0
+    assert 0 < recorded(conn) < WORST * 3
 
 
 def test_a_batch_split_in_two_and_killed_between_them(conn, world):  # noqa: F811
-    """The first half is collected; the second, whose id was never kept, is not forgotten."""
+    """The first half is collected, and the second, whose id was never kept, is found."""
     lot_id = lot_of(conn, 4)
     approve_batch(conn, world, lot_id, WORST * 4)
     fake = BatchProvider(max_requests=2, polls_before_done=0)
@@ -177,11 +181,11 @@ def test_a_batch_split_in_two_and_killed_between_them(conn, world):  # noqa: F81
         release.set()
         assert runner.sweep_dead(conn) == 0 and runner.waiting_lots(conn) == [lot_id]
         done = go(server, lot_id, batch_poll_s=0.01)
-    assert (done["state"], done["ok"], done["error"]) == ("finished", 2, 2)
-    assert "no batch id" in done["note"]
+    assert (done["state"], done["ok"], done["error"]) == ("finished", 4, 0)
     assert count(conn, "SELECT reserved_usd FROM run") == 0
-    assert count(conn, "SELECT sum(cost_usd::numeric) FROM response WHERE status = 'error'"
-                 ) == WORST * 2  # fmt: skip
+    assert len(fake.batches) == 2  # nothing was submitted again
+    found = count(conn, "SELECT legacy->'batches' FROM run ORDER BY id LIMIT 1")
+    assert [bool(p.get("found_by_looking")) for p in found] == [False, True]
 
 
 def test_a_refused_half_releases_the_half_never_submitted(conn, world):  # noqa: F811

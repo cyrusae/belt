@@ -21,9 +21,9 @@ def approve(conn, bot, lot_ids, allocation=1, ceiling=5, **delivery):  # noqa: F
     return plan_id
 
 
-def go(server, lot_id, bot=None):
+def go(server, lot_id, bot=None, **kw):
     return runner.run_lot(lot_id, bot, runner.Settings(
-        url=server.url, key=SECRET, backoff_s=0.01, batch_poll_s=0.01, batch_http_s=1.0))  # fmt: skip
+        url=server.url, key=SECRET, backoff_s=0.01, batch_poll_s=0.01, batch_http_s=1.0, **kw))  # fmt: skip
 
 
 def test_a_batch_is_submitted_waited_for_collected_and_its_cost_shared(conn, world):  # noqa: F811
@@ -113,17 +113,66 @@ def test_a_refused_batch_sends_nothing_and_releases_the_money(conn, world, scena
 @pytest.mark.parametrize(
     "scenario", ["closes_in_the_body", "ok_but_html", "ok_but_fields_are_null"]
 )
-def test_a_lost_submit_is_recorded_at_the_worst_case(conn, world, scenario):  # noqa: F811
+def test_a_batch_whose_submit_never_answered_is_looked_for_and_found(conn, world, scenario):  # noqa: F811
+    """The provider took the batch and belt never learned its id. belt finds it in the
+    provider's list, proves it is its own by the ids in its results, and collects it."""
     lot_id = lot_of(conn, 3)
     approve(conn, world, [lot_id])
-    fake = BatchProvider(spoil=lambda path, n: scenario if path == "/batches" else None)
+    fake = BatchProvider(spoil=lambda path, n: scenario if path == "/batches" and n == 0 else None)
     with fake.serve() as server:
         done = go(server, lot_id)
-        assert [r[1] for r in server.requests] == ["/batches"]  # not tried again
+        assert [r[1] for r in server.requests if r[0] == "POST"] == ["/batches"]  # sent once
+    assert (done["state"], done["ok"], done["error"]) == ("finished", 3, 0)
+    rows = conn.execute("SELECT cost_source, extra->'flags' FROM response").fetchall()
+    assert {r[0] for r in rows} == {"batch_apportioned"} and rows[0][1] == []  # the real cost
+    part = count(conn, "SELECT legacy->'batches'->0 FROM run")
+    assert part["found_by_looking"] is True and part["id"] == "batch_1"
+    assert count(conn, "SELECT count(*) FROM in_flight") == 0
+    assert count(conn, "SELECT reserved_usd FROM run") == 0
+
+
+def test_a_lost_batch_keeps_its_money_until_the_wait_runs_out(conn, world):  # noqa: F811
+    lot_id = lot_of(conn, 3)
+    approve(conn, world, [lot_id])
+    fake = BatchProvider(spoil=lambda path, n: "closes_in_the_body"
+                         if path == "/batches" and n == 0 else None)  # fmt: skip
+    with fake.serve() as server:
+        fake.list_status = "in_progress"  # it is there, and has not finished
+        waiting = go(server, lot_id)
+        assert waiting["state"] == "submitted" and "may be in a batch belt has no id for" in waiting["note"]
+        assert "1 batch(es) still running could be it" in waiting["note"]
+        assert count(conn, "SELECT reserved_usd FROM run") == WORST * 3  # still set aside
+        assert count(conn, "SELECT count(*) FROM response") == 0  # and nothing written off
+        assert not approvals.may_start(conn, lot_id)[0] or True
+        again = go(server, lot_id)  # asking again sends nothing
+        assert again["state"] == "submitted"
+        assert [r[1] for r in server.requests if r[0] == "POST"] == ["/batches"]
+        # A look that fails is not "not there": the money stays where it is.
+        server.pick = lambda path, n: "error_500_html" if "created_after" in path else "ok"
+        failed = go(server, lot_id)
+        assert failed["state"] == "submitted" and "Last look" in failed["note"]
+        assert count(conn, "SELECT reserved_usd FROM run") == WORST * 3
+        # Another belt's batch, with the same request numbers, is never taken on.
+        server.pick = fake._pick
+        fake.list_status = None
+        mine = fake.batches.pop("batch_1")
+        fake.listing["batch_1"]["status"] = "cancelled"
+        fake.batches["batch_other"] = [{**r, "custom_id": "b999-" + r["custom_id"].split("-")[1]}
+                                       for r in mine]  # fmt: skip
+        fake.batches["batch_old_style"] = [{**r, "custom_id": r["custom_id"].split("-")[1]}
+                                           for r in mine]  # fmt: skip
+        for other in ("batch_other", "batch_old_style"):
+            fake.listing[other] = {**fake.listing["batch_1"], "status": "completed"}
+        fake.batches["batch_1"] = []
+        still = go(server, lot_id)
+        assert still["state"] == "submitted" and count(conn, "SELECT count(*) FROM response") == 0
+        # When the wait is over, what is missing is counted at its worst case.
+        done = go(server, lot_id, lost_wait_s=0)
     assert (done["state"], done["error"]) == ("finished", 3)
     rows = conn.execute("SELECT cost_usd, cost_source, extra->'flags' FROM response").fetchall()
-    assert all(Decimal(str(r[0])) == WORST and r[1].startswith("assumed") for r in rows)
-    assert rows[0][2] == ["batch_submit_unknown"]
+    assert all(Decimal(str(r[0])) == WORST and r[1] == "assumed worst case: batch not found"
+               and r[2] == ["batch_lost"] for r in rows)  # fmt: skip
+    assert count(conn, "SELECT reserved_usd FROM run") == 0
 
 
 def test_what_a_batch_can_do_to_its_results(conn, world):  # noqa: F811

@@ -69,6 +69,10 @@ class Settings:
     batch_poll_s: float = 60.0  # how often a submitted batch is asked about
     batch_window: str = "24h"  # how long the provider may take
     batch_http_s: float = 120.0  # for one call about a batch
+    # How long belt looks for a batch it may have submitted but has no id for, before it
+    # gives up and counts those requests at their worst case.
+    lost_wait_s: float = field(
+        default_factory=lambda: 3600 * float(os.environ.get("BELT_LOST_BATCH_WAIT_H") or 48))
     url: str | None = None  # default: the provider's own address
     key: str | None = None  # default: the environment
     account: str | None = None
@@ -291,6 +295,20 @@ def _close_dead(conn: psycopg.Connection, run_id: int) -> int:
     """Close a run belt was stopped in the middle of. The caller holds its lot's lock.
     Money set aside that no in-flight row explains stays set aside: nobody knows what it
     was for, so nobody can say it was not spent."""
+    if conn.execute("SELECT state FROM run WHERE id = %s", (run_id,)).fetchone()[0] != "running":
+        return 0  # already closed, or a batch that is out: nothing here is dead
+    lost_batch = conn.execute(
+        "UPDATE run SET state = 'submitted', legacy = legacy || jsonb_build_object("
+        "'lost_since', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"+00:00\"'), "
+        "'lost_why', 'belt stopped while submitting'), note = 'belt stopped while a batch was "
+        "being submitted; looking for it' WHERE id = %s AND state = 'running' AND mode = 'batch' "
+        "AND EXISTS (SELECT 1 FROM in_flight f WHERE f.run_id = run.id)",
+        (run_id,),
+    ).rowcount
+    if lost_batch:
+        # The provider may have taken a batch whose id was never kept. The money stays set
+        # aside and the batch is looked for (belt.batch) before anything is written off.
+        return lost_batch
     _write_off(conn, run_id)
     return conn.execute(
         "UPDATE run SET state = 'interrupted', status = 'incomplete', "
@@ -502,7 +520,10 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
     waiting = conn.execute(
         "SELECT u.id, u.plan_id, pl.delivery, pl.hold_after FROM run u JOIN plan_lot pl "
         "ON pl.plan_id = u.plan_id AND pl.lot_id = u.lot_id WHERE u.lot_id = %s "
-        "AND u.state = 'submitted' ORDER BY u.id DESC LIMIT 1",
+        # Also a batch run belt was stopped in the middle of: it may have submitted a
+        # batch whose id it never kept, so it is looked for and not sent again.
+        "AND (u.state = 'submitted' OR (u.state = 'running' AND u.mode = 'batch' AND EXISTS "
+        "(SELECT 1 FROM in_flight f WHERE f.run_id = u.id))) ORDER BY u.id DESC LIMIT 1",
         (lot_id,),
     ).fetchone()
     if waiting:
@@ -512,6 +533,8 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
             raise NotAllowed(f"{via.KEY_ENV} is not set where belt runs.")
         if not _lock(conn, lot_id):
             raise NotAllowed(f"Lot {lot_id} is already being run.")
+        _close_dead(conn, waiting[0])  # holding the lock: if it says running, it is not
+        conn.commit()
         price = _price(conn, setup, "batch")
         return waiting[0], {"plan_id": waiting[1], "setup": setup, "lot_params": lot_params,
                             "price": price, "key": key, "limit": lot_params.get("max_tokens") or 0,
