@@ -25,6 +25,7 @@ from belt import (
     captures,
     checkpoints,
     clients,
+    corrections,
     db,
     estimate,
     grants,
@@ -251,7 +252,9 @@ def list_approvals(conn: Conn, client: Reader, status: str | None = None) -> lis
     rows = conn.execute(
         "SELECT r.id, r.kind, r.status, j.slug, r.plan_id, r.protocol_id, r.requested_at, "
         "r.decided_at, r.expires_at, r.numbers FROM approval_request r "
-        "JOIN project j ON j.id = r.project_id WHERE (%s::text IS NULL OR r.status = %s) "
+        # A correction is about a provider key, not a project: only a token for every
+        # project sees it.
+        "LEFT JOIN project j ON j.id = r.project_id WHERE (%s::text IS NULL OR r.status = %s) "
         "AND (%s::text IS NULL OR j.slug = %s) ORDER BY r.requested_at DESC LIMIT 200",
         (status, status, client.project, client.project),
     ).fetchall()
@@ -445,7 +448,7 @@ def get_run(run_id: int, conn: Conn, client: Reader) -> dict:
     ).fetchall())  # fmt: skip
     items = conn.execute("SELECT n_items FROM lot WHERE id = %s", (row[0],)).fetchone()[0]
     spent = conn.execute(
-        "SELECT COALESCE(sum(cost_usd::numeric), 0) FROM response WHERE run_id = %s", (run_id,)
+        "SELECT COALESCE(sum(cost_now(response)), 0) FROM response WHERE run_id = %s", (run_id,)
     ).fetchone()[0]
     keys = ("lot_id", "plan_id", "state", "status", "started_at", "ended_at", "note")
     return {"run_id": run_id, **dict(zip(keys, row, strict=False)), "items": items,
@@ -541,6 +544,40 @@ class NewGrant(BaseModel):
     per_lot_usd: Decimal | None = Field(default=None, gt=0)
     per_lot_requests: int | None = Field(default=None, ge=1)
     model: str | None = Field(default=None, max_length=120)
+
+
+class NewCorrection(BaseModel):
+    # Why it is being asked for; shown on the card.
+    note: str = Field(min_length=1, max_length=1500)
+    model: str | None = Field(default=None, max_length=120)
+
+
+@router.post("/corrections", status_code=202)
+def request_correction(body: NewCorrection, conn: Conn, client: Writer,
+                       bot: Annotated[Bot, Depends(get_bot)]) -> dict:  # fmt: skip
+    """Ask a person to correct costs belt had to assume, from the provider's own total
+    for belt's key. Changes nothing: only their tap applies a correction."""
+    if client.project is not None:
+        raise HTTPException(403, "A correction is about the provider key, which every project "
+                                 "shares. Only a token for every project may ask for one.")  # fmt: skip
+    key = os.environ.get(runner.openrouter.KEY_ENV)
+    if not key:
+        raise HTTPException(422, f"{runner.openrouter.KEY_ENV} is not set where belt runs.")
+    requester = {"token": client.name, **({"model": body.model} if body.model else {})}
+    try:
+        return corrections.propose(conn, bot, key, body.note, requester=requester)
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(422, str(refusal)) from refusal
+    except BotError as error:
+        raise HTTPException(503, f"The approval bot could not be asked: {error}") from error
+
+
+@router.get("/corrections")
+def list_corrections(conn: Conn, client: Reader) -> list[dict]:
+    """Corrections in effect: which responses, from what figure to what, and who approved."""
+    if client.project is not None:
+        raise HTTPException(403, "Corrections are listed for a token for every project.")
+    return corrections.listing(conn)
 
 
 @router.post("/grants", status_code=202)

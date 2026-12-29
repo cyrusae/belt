@@ -140,7 +140,7 @@ def held(conn: psycopg.Connection, grant_id: int) -> Decimal:
     """What plans under the grant hold: a live plan holds its whole ceiling; a plan that
     has ended holds only what it spent."""
     rows = conn.execute(
-        "SELECT p.status, p.ceiling_usd, COALESCE((SELECT sum(x.cost_usd::numeric) FROM run u "
+        "SELECT p.status, p.ceiling_usd, COALESCE((SELECT sum(cost_now(x)) FROM run u "
         "JOIN response x ON x.run_id = u.id WHERE u.plan_id = p.id), 0) FROM plan p "
         "WHERE p.grant_id = %s",
         (grant_id,),

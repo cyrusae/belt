@@ -183,7 +183,7 @@ def _reserve(conn: psycopg.Connection, run_id: int, plan_id: int, lot_id: int,
         conn.rollback()
         return f"lot_{lot_state}"
     rows = conn.execute(
-        "SELECT r.lot_id, COALESCE((SELECT sum(x.cost_usd::numeric) FROM response x "
+        "SELECT r.lot_id, COALESCE((SELECT sum(cost_now(x)) FROM response x "
         "WHERE x.run_id = r.id), 0)::numeric + r.reserved_usd FROM run r WHERE r.plan_id = %s",
         (plan_id,),
     ).fetchall()
