@@ -26,13 +26,14 @@ runner.run_lot(int(sys.argv[1]), None, runner.Settings(
 
 
 class Holding:
-    """Takes requests in and answers none of them until `open` is set."""
+    """Answers the first `let` requests, then takes requests in and answers none of them
+    until `open` is set. `took` counts the ones held."""
 
-    def __init__(self, path: str | None = None):
-        self.open, self.path, self.took = threading.Event(), path, 0
+    def __init__(self, path: str | None = None, let: int = 0):
+        self.open, self.path, self.took, self.let = threading.Event(), path, 0, let
 
     def __call__(self, path: str, n: int) -> str:
-        if self.path is None or path == self.path:
+        if (self.path is None or path == self.path) and n >= self.let:
             self.took += 1
             self.open.wait(20)
         return "ok"
@@ -201,17 +202,17 @@ def test_a_lost_request_can_be_sent_again_on_hardware_of_your_own(conn, world): 
     of a lot, when every place is taken."""
     from tests import test_vllm as own
 
-    lot_id = own.lot(conn, n=2)
+    lot_id = own.lot(conn, n=6)
     own.approve(conn, world, [{"lot_id": lot_id,
                                "delivery": {"timeout_s": 30, "concurrency": 2}}])  # fmt: skip
-    holding = Holding("/v1/chat/completions")
+    holding = Holding("/v1/chat/completions", let=4)
     with Hostile(holding, good=own.serving()) as server:
         own.register(conn, server)
         kill_while_in_flight(server, holding, lot_id, 2)
         wait_until_dead(conn, lot_id)
         holding.open.set()
         done = own.go(lot_id)
-    assert (done["state"], done["ok"], done["sealed"]) == ("finished", 2, True)
+    assert (done["state"], done["ok"], done["sealed"]) == ("finished", 2, True) and done["cached"] == 4
 
 
 def test_lost_requests_still_use_up_the_limits_for_the_others(conn, world):  # noqa: F811
