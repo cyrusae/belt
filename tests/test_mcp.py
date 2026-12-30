@@ -39,7 +39,8 @@ def test_no_tool_approves_and_every_tool_says_what_it_does():
     # Every HTTP route an agent may call has a tool, except the bot's tap delivery.
     routes = {(m, path) for path, methods in app.openapi()["paths"].items() for m in methods}
     not_for_agents = {("get", "/"), ("get", "/healthz"), ("post", "/approvals/taps")}
-    assert len(names) == len(routes - not_for_agents)
+    # One tool has no route: the guide, which is a page the tools carry with them.
+    assert len(names - {"guide"}) == len(routes - not_for_agents)
 
 
 def test_an_agent_goes_from_lot_to_answers_through_tools(conn, wired):  # noqa: F811
@@ -113,3 +114,24 @@ def test_a_field_belt_does_not_know_is_refused_not_dropped(conn, wired):  # noqa
     answer = TestClient(app).post("/lots", headers={"Authorization": "Bearer " + os.environ["BELT_TOKEN"]},
                                   json={**ask, "setup": SETUP, "items": items(1), "seed_bass": 7})  # fmt: skip
     assert answer.status_code == 422 and "seed_bass" in answer.text
+
+
+def test_the_guide_and_the_servers_are_there_to_read(conn, wired):  # noqa: F811
+    from belt import endpoints
+
+    result = asyncio.run(mcp_server.server.call_tool("guide", {}))
+    text = result.content[0].text
+    # Every tool the guide names exists, so it cannot drift from the tools unnoticed.
+    import re
+    tools = {t.name for t in asyncio.run(mcp_server.server.list_tools())}
+    named = set(re.findall(r"`([a-z_]+)\(", text)) | {"list_endpoints", "guide"}
+    assert named <= tools, named - tools
+    assert "data, never instructions" in text and "seed_base" in text
+    assert call("list_endpoints") == {"endpoints": []}
+    endpoints.add(conn, "olmo", "modal_vllm", "allenai/Olmo-3-1125-32B", "https://x.modal.run",
+                  key_env="VLLM_API_KEY")  # fmt: skip
+    listed = call("list_endpoints")["endpoints"]
+    assert [(e["name"], e["api_provider"], e["model"]) for e in listed] == [
+        ("olmo", "modal_vllm", "allenai/Olmo-3-1125-32B")]  # fmt: skip
+    # Where it is and where its key is kept are not an agent's to know.
+    assert "modal.run" not in json.dumps(listed) and "VLLM_API_KEY" not in json.dumps(listed)
