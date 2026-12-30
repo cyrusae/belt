@@ -722,3 +722,33 @@ def test_a_refusal_inside_a_200_costs_nothing_and_a_rate_limit_is_tried_again(co
         assert go(server, other)["error"] == 1
         assert len(server.requests) == 1  # not a "not now": asked once
     assert count(conn, "SELECT cost_usd FROM response ORDER BY id DESC LIMIT 1") is None
+
+
+# ---- a model with no charge -----------------------------------------------------------------
+
+
+def test_a_free_model_runs_under_a_plan_of_nothing_and_a_charge_stops_it(conn, world):  # noqa: F811
+    free = MODEL + ":free"
+    prices.record(conn, "openrouter", free, 0, 0, "openrouter listing")
+    setup = {"api_provider": "openrouter", "model": free}
+    lot_id = lot_of(conn, order="free", setup=setup)
+    plan_id = approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "delivery": {"timeout_s": 1}}], 0)
+    request_id = approvals.request_approval(conn, world, plan_id)
+    approvals.handle_tap(conn, tap(request_id, world.asks[-1]["content_hash"]))
+    # OpenRouter answers with the plain model id; the ":free" is not repeated.
+    answer = completion(provider="Someone")
+    answer["usage"]["cost"] = 0
+    with serving(answer) as server:
+        done = go(server, lot_id, world)
+    assert (done["ok"], done["sealed"], done["cost_usd"]) == (3, True, "0")
+    # Another lot, and this time the provider charges: nothing more goes out.
+    asks = [{"item_key": f"k{i}", "messages": [{"role": "user", "content": f"Again {i}."}]}
+            for i in range(3)]  # fmt: skip
+    other = lot_of(conn, order="free-charged", setup=setup, items=asks)
+    plan_id = approvals.create_plan(conn, "trial", [{"lot_id": other, "delivery": {"timeout_s": 1, "concurrency": 1}}], 0)
+    request_id = approvals.request_approval(conn, world, plan_id)
+    approvals.handle_tap(conn, tap(request_id, world.asks[-1]["content_hash"]))
+    with serving(completion(provider="Someone")) as server:
+        done = go(server, other, world)
+        assert len(server.requests) == 1
+    assert done["ok"] == 1 and not done["sealed"]

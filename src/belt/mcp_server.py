@@ -194,7 +194,8 @@ async def request_registration(protocol_id: int, label: str, note: str | None = 
 
 @server.tool()
 async def submit_lot(project: str, protocol: str, order: str, setup: dict, items: list[dict],
-                     params: dict, kind: str = "elicitation") -> dict:  # fmt: skip
+                     params: dict, kind: str = "elicitation",
+                     seed_base: int | None = None) -> dict:  # fmt: skip
     """Freeze a set of requests as a lot. Sends nothing and asks nobody.
 
     setup: {"api_provider": "openrouter", "model": "<id as OpenRouter spells it>",
@@ -209,12 +210,23 @@ async def submit_lot(project: str, protocol: str, order: str, setup: dict, items
     reject temperature, top_p and top_k, so leave "sampling" out unless the model takes them.
     items: [{"item_key": "...", "messages": [{"role": "user", "content": "..."}],
     "sample_index": 0}]. To ask the same thing again on purpose, use another sample_index.
+    For a base model on a vLLM server, give "prompt": "<text>" in place of "messages": it is
+    sent as it is, with no chat template, and the answer is the continuation alone (the
+    prompt is not repeated; spaces at either end are kept). To prefill, end the prompt with
+    the opening words. Only vLLM setups take a prompt. "logprobs", "top_logprobs" and
+    "return_token_ids" work for one as for a conversation and are read back in the same shape.
+    seed_base: one whole number from which belt draws a different seed for every request,
+    so samples of one item never share a seed and the lot can be drawn again. Prefer it to
+    setting "seed" on items; give one or the other, and neither for Anthropic. A seed says
+    how a sample was drawn; it does not promise the same answer again.
+    A free OpenRouter model ("<id>:free") is an ordinary setup whose plan has a ceiling of 0.
     params: must set max_tokens. May set "logprobs": true, "top_logprobs": up to 20, and
     on a vLLM server "return_token_ids": true. Alternatives cost storage: 20 of them make
     an answer's stored size hundreds of times larger, so ask for as few as the analysis needs. The same content submitted again is the same lot."""
     return await _call("POST", "/lots", {"project": project, "protocol": protocol,
                                          "order": order, "setup": setup, "items": items,
-                                         "params": params, "kind": kind})  # fmt: skip
+                                         "params": params, "kind": kind,
+                                         "seed_base": seed_base})  # fmt: skip
 
 
 @server.tool()

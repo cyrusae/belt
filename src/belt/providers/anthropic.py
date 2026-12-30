@@ -109,6 +109,9 @@ def _blocks(content) -> list[dict] | str | None:
 
 def unsendable(request_body: dict) -> str | None:
     """Why this request cannot be sent to Anthropic as it is, or None if it can."""
+    if isinstance(request_body, dict) and "prompt" in request_body:
+        return ("it is a bare prompt, which belt sends only to a vLLM server of your own; "
+                "give 'messages' here")  # fmt: skip
     messages = request_body.get("messages") if isinstance(request_body, dict) else None
     if not isinstance(messages, list) or not messages:
         return "it has no messages"

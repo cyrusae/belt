@@ -303,6 +303,7 @@ class NewLot(BaseModel):
     items: list[dict] = Field(min_length=1)
     params: dict = {}
     kind: Literal["elicitation", "coding", "probe", "calibration"] = "elicitation"
+    seed_base: int | None = None
 
 
 @router.post("/protocols", status_code=201)
@@ -347,7 +348,7 @@ def submit_lot(body: NewLot, conn: Conn, client: Writer) -> dict:
     _scope(client, body.project)
     try:
         return submit.submit_lot(conn, body.project, body.protocol, body.order, body.setup,
-                                 body.items, body.params, body.kind)  # fmt: skip
+                                 body.items, body.params, body.kind, body.seed_base)  # fmt: skip
     except approvals.NotAllowed as refusal:
         raise HTTPException(422, str(refusal)) from refusal
 

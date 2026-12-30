@@ -680,3 +680,183 @@ def test_a_lot_on_your_own_hardware_is_sent_many_at_a_time_unless_the_plan_says(
     assert other != plan_id
     with pytest.raises(approvals.NotAllowed, match="from 1 to 128"):
         approvals.create_plan(conn, "trial", [{"lot_id": gpu, "delivery": {"concurrency": 500}}], 5)
+
+
+# ---- a bare prompt for a base model ---------------------------------------------------------
+
+BASE = "allenai/OLMo-2-1124-7B"
+BASE_SETUP = {"api_provider": "modal_vllm", "model": BASE, "precision": "bf16",
+              "backend": "vllm 0.31.0", "sampling": {"temperature": 1.0}}  # fmt: skip
+PROMPT = "Poems about winter\n\n1.\nThe frost "  # ends in a space on purpose
+
+
+def continuing(text=" came early to the field"):
+    chat = serving(model=BASE)
+
+    def good(path: str) -> bytes:
+        if path != vllm.PROMPT_PATH:
+            return chat(path)
+        return json.dumps({
+            "id": "cmpl-1", "object": "text_completion", "model": BASE,
+            "choices": [{"index": 0, "finish_reason": "length", "text": text}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 6, "total_tokens": 15},
+        }).encode()  # fmt: skip
+    return good
+
+
+def poems(conn, n=3, setup=BASE_SETUP, params=None, **item):  # noqa: F811
+    items = [{"item_key": "winter", "sample_index": i, "prompt": PROMPT, **item} for i in range(n)]
+    return submit.submit_lot(conn, "trial", "scratch", "poems", setup, items,
+                             params or {"max_tokens": 60, "stop": ["\n\n2."]})["lot_id"]  # fmt: skip
+
+
+def test_a_bare_prompt_is_sent_as_it_is_and_its_continuation_kept(conn, world):  # noqa: F811
+    lot_id = poems(conn)
+    approve(conn, world, [{"lot_id": lot_id}])
+    with Hostile("ok", good=continuing()) as server:
+        endpoints.add(conn, "olmo", "modal_vllm", BASE, server.url)
+        done = go(lot_id, world)
+        sent = [json.loads(b) for _, path, b in server.requests if path == vllm.PROMPT_PATH]
+        assert not [1 for _, path, _ in server.requests if path == vllm.PATH]
+    assert len(sent) == 3 and (done["ok"], done["sealed"]) == (3, True)
+    assert sent[0]["prompt"] == PROMPT and "messages" not in sent[0]
+    assert "chat_template_kwargs" not in sent[0]
+    assert sent[0]["model"] == BASE and sent[0]["max_tokens"] == 60 and sent[0]["stop"] == ["\n\n2."]
+    assert sent[0]["temperature"] == 1.0
+    rows = conn.execute("SELECT r.response_text, r.finish_reason, r.extra->'flags', q.body FROM response r "
+                        "JOIN request q ON q.id = r.request_id").fetchall()  # fmt: skip
+    # Leading and trailing spaces are part of the text on both sides.
+    assert {r[0] for r in rows} == {" came early to the field"} and rows[0][3] == {"prompt": PROMPT}
+    assert rows[0][1] == "length" and "truncated" in rows[0][2]
+    assert count(conn, "SELECT count(DISTINCT request_hash) FROM request") == 3
+
+
+def test_a_bare_prompt_goes_only_where_it_can_and_asks_only_for_what_is_kept(conn, world):  # noqa: F811
+    for setup, why in (
+        ({"api_provider": "openrouter", "model": "vendor/model"}, "only to a vLLM server"),
+        ({"api_provider": "anthropic", "model": "claude-haiku-5-5"}, "only to a vLLM server"),
+    ):
+        with pytest.raises(submit.NotAllowed, match=why):
+            poems(conn, setup=setup)
+    with pytest.raises(submit.NotAllowed, match="both 'messages' and 'prompt'"):
+        poems(conn, messages=[{"role": "user", "content": "Hi"}])
+    for bad in ("", 7, None):
+        with pytest.raises(submit.NotAllowed, match="'prompt' is text"):
+            submit.submit_lot(conn, "trial", "scratch", "poems", BASE_SETUP,
+                              [{"item_key": "a", "prompt": bad}], {"max_tokens": 5})  # fmt: skip
+    # A chat lot and a prompt lot on the same server each go to their own door.
+    assert vllm.path({"messages": []}) == vllm.PATH
+    assert vllm.input_tokens_at_most({"prompt": "abcd"}) == 2 + 8
+
+
+def _spoken(tokens, values, tops, ids, prompt_ids, text=None):
+    """A completions answer with log probabilities and token ids, as vLLM 0.36 gives them."""
+    offsets, at = [], 0
+    for t in tokens:
+        offsets.append(at)
+        at += len(t)
+    return {
+        "id": "cmpl-2", "object": "text_completion", "model": BASE,
+        "choices": [{"index": 0, "finish_reason": "stop", "text": text or "".join(tokens),
+                     "logprobs": {"text_offset": offsets, "token_logprobs": values,
+                                  "tokens": tokens, "top_logprobs": tops},
+                     "token_ids": ids, "prompt_token_ids": prompt_ids}],
+        "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": len(ids),
+                  "total_tokens": len(prompt_ids) + len(ids)},
+    }  # fmt: skip
+
+
+# The chosen token comes first; at the second position it is not among the two likeliest.
+TOKENS, VALUES = [" came", " late"], [-0.4, -5.5]
+TOPS = [{" came": -0.4, " fell": -1.9}, {" late": -5.5, " early": -0.2, " soon": -2.5}]
+IDS, PROMPT_IDS = [2643, 3389], [100257, 47, 78, 12116]
+
+
+def test_a_bare_prompt_keeps_log_probabilities_and_token_ids_in_the_one_shape(conn, world):  # noqa: F811
+    chat = serving(model=BASE)
+    answer = json.dumps(_spoken(TOKENS, VALUES, TOPS, IDS, PROMPT_IDS)).encode()
+    lot_id = poems(conn, n=1, params={"max_tokens": 60, "logprobs": True, "top_logprobs": 2,
+                                      "return_token_ids": True})  # fmt: skip
+    approve(conn, world, [{"lot_id": lot_id}])
+    with Hostile("ok", good=lambda path: answer if path == vllm.PROMPT_PATH else chat(path)) as server:
+        endpoints.add(conn, "olmo", "modal_vllm", BASE, server.url)
+        done = go(lot_id, world)
+        sent = json.loads(next(b for _, path, b in server.requests if path == vllm.PROMPT_PATH))
+    assert done["ok"] == 1
+    # One number at that door: how many alternatives. The chat pair is not sent.
+    assert sent["logprobs"] == 2 and "top_logprobs" not in sent and sent["return_token_ids"] is True
+    stored, ids, extra = conn.execute("SELECT logprobs, token_ids, extra FROM response").fetchone()
+    assert ids == IDS and extra["prompt_token_ids"] == PROMPT_IDS and extra["flags"] == []
+    # Read back in the chat shape: alternatives by likelihood, as many as were asked for.
+    assert captures.expand(stored) == [
+        {"token": " came", "logprob": -0.4, "top_logprobs": [
+            {"token": " came", "logprob": -0.4}, {"token": " fell", "logprob": -1.9}]},
+        {"token": " late", "logprob": -5.5, "top_logprobs": [
+            {"token": " early", "logprob": -0.2}, {"token": " soon", "logprob": -2.5}]},
+    ]  # fmt: skip
+    assert stored["no_bytes"] == "all"  # said once, not once per token
+    # Not kept twice.
+    first = extra["raw"]["choices"][0]
+    assert first["logprobs"] == runner.MOVED and first["token_ids"] == runner.MOVED
+    assert first["prompt_token_ids"] != PROMPT_IDS and first["text"] == " came late"
+
+
+def test_a_bare_prompt_asking_for_no_alternatives_keeps_none():
+    stored = {"route_model_id": BASE, "api_provider": "modal_vllm"}
+    sent = vllm.build(stored, {"prompt": PROMPT}, {"max_tokens": 9, "logprobs": True}, None)
+    assert sent["logprobs"] == 1  # that door will not take zero
+    got = vllm.read(_spoken(TOKENS, VALUES, TOPS, IDS, PROMPT_IDS), stored, None, top=0)
+    assert [e["top_logprobs"] for e in got["logprobs"]] == [[], []]
+    assert [e["logprob"] for e in got["logprobs"]] == VALUES
+    plain = vllm.build(stored, {"prompt": PROMPT}, {"max_tokens": 9}, None)
+    assert "logprobs" not in plain
+    # A shape belt does not know is not guessed at: the answer is kept, flagged by the runner.
+    odd = _spoken(TOKENS, VALUES[:1], TOPS, IDS, PROMPT_IDS)
+    got = vllm.read(odd, stored, None, top=2)
+    assert got["status"] == "ok" and "logprobs" not in got and got["token_ids"] == IDS
+
+
+# ---- seeds belt draws -----------------------------------------------------------------------
+
+
+def test_one_base_gives_every_request_its_own_seed_and_the_same_ones_again(conn, world):  # noqa: F811
+    items = [{"item_key": k, "sample_index": i, "prompt": PROMPT} for k in ("winter", "spring")
+             for i in range(36)]  # fmt: skip
+    drawn = lambda order, base: submit.submit_lot(
+        conn, "trial", "scratch", order, BASE_SETUP, items, {"max_tokens": 60}, seed_base=base)
+    first = drawn("seeded", 20261231)
+    rows = conn.execute(
+        "SELECT li.item_key, li.sample_index, q.seed FROM lot_item li JOIN request q "
+        "ON q.id = li.request_id WHERE li.lot_id = %s", (first["lot_id"],)).fetchall()  # fmt: skip
+    assert len(rows) == 72 and all(0 <= seed < 2**31 for _, _, seed in rows)
+    assert all(seed == submit.seed_for(20261231, key, i) for key, i, seed in rows)
+    for key in ("winter", "spring"):  # no two samples of one item share a seed
+        assert len({seed for k, _, seed in rows if k == key}) == 36
+    assert count(conn, "SELECT seed_base FROM lot WHERE id = %s", first["lot_id"]) == 20261231
+    # The same base again is the same lot; another base is another lot with other seeds.
+    assert drawn("seeded", 20261231)["lot_id"] == first["lot_id"]
+    other = drawn("seeded", 7)
+    assert other["lot_id"] != first["lot_id"]
+    assert submit.seed_for(7, "winter", 0) != submit.seed_for(20261231, "winter", 0)
+    # The seed is what is sent.
+    approve(conn, world, [{"lot_id": first["lot_id"]}])
+    with Hostile("ok", good=continuing()) as server:
+        endpoints.add(conn, "olmo", "modal_vllm", BASE, server.url)
+        go(first["lot_id"], world)
+        sent = {json.loads(b)["seed"] for _, path, b in server.requests if path == vllm.PROMPT_PATH}
+    assert sent == {seed for _, _, seed in rows}
+
+
+def test_a_base_is_refused_where_it_cannot_mean_anything(conn, world):  # noqa: F811
+    one = [{"item_key": "a", "prompt": PROMPT}]
+    with pytest.raises(submit.NotAllowed, match="Give one or the other"):
+        submit.submit_lot(conn, "trial", "scratch", "s", BASE_SETUP, [{**one[0], "seed": 4}],
+                          {"max_tokens": 5}, seed_base=1)  # fmt: skip
+    with pytest.raises(submit.NotAllowed, match="takes no seed"):
+        submit.submit_lot(conn, "trial", "scratch", "s", {"api_provider": "anthropic",
+                          "model": "claude-haiku-5-5"}, [{"item_key": "a", "messages": [
+                              {"role": "user", "content": "Hi"}]}], {"max_tokens": 5}, seed_base=1)  # fmt: skip
+    for bad in (-1, 2**63, 1.5, "7", True):
+        with pytest.raises(submit.NotAllowed, match="'seed_base' is a whole number"):
+            submit.submit_lot(conn, "trial", "scratch", "s", BASE_SETUP, one, {"max_tokens": 5},
+                              seed_base=bad)  # fmt: skip
