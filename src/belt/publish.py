@@ -169,7 +169,9 @@ def build(conn: psycopg.Connection, project: str, lot_ids: list[int], out: Path)
                         kept += 1
                 items.write(json.dumps({
                     "item_key": key, "sample_index": sample, "condition": condition,
-                    "messages": (body or {}).get("messages"), "response": response,
+                    "messages": (body or {}).get("messages"),
+                    **({"prompt": body["prompt"]} if "prompt" in (body or {}) else {}),
+                    "response": response,
                 }, ensure_ascii=False) + "\n")  # fmt: skip
             if inline:
                 inline.close()

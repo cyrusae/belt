@@ -8,6 +8,9 @@ vLLM speaks the same chat format as OpenRouter, so reading is shared. What diffe
 - Nothing vouches for what is loaded. The setup has to state the precision and the vLLM
   version, and belt checks what the server says before each run (belt.endpoints).
 - The address comes from an endpoint a person registered, never from the lot.
+- A request may be a bare prompt in place of a conversation: text sent as it is, with no
+  chat template, for a base model to continue. It goes to the server's completions door.
+  The answer is the continuation alone; the prompt is not repeated in it.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ NAMES = ("runpod_vllm", "modal_vllm", "kaggle_vllm", "home_vllm")
 OWN_HARDWARE = True
 URL = None  # from the registered endpoint
 PATH = "/v1/chat/completions"
+PROMPT_PATH = "/v1/completions"
 KEY_ENV = "VLLM_API_KEY"
 MODES = ("sync",)
 NOT_NOW = (429, 503)
@@ -80,14 +84,27 @@ def unsendable(request_body: dict) -> str | None:
     return None
 
 
+def path(request_body: dict) -> str:
+    return PROMPT_PATH if "prompt" in request_body else PATH
+
+
+# Not built for a bare prompt yet: the completions door answers these in another shape.
+NOT_WITH_PROMPT = ("logprobs", "top_logprobs", "return_token_ids")
+
+
 def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None,
           mode: str = "sync") -> dict:  # fmt: skip
     payload = {**(setup.get("sampling") or {}), **lot_params}
     for key in NOT_SENDABLE:
         payload.pop(key, None)
-    payload.update(model=setup["route_model_id"], messages=request_body["messages"])
+    payload["model"] = setup["route_model_id"]
+    bare = "prompt" in request_body
+    if bare:
+        payload["prompt"] = request_body["prompt"]
+    else:
+        payload["messages"] = request_body["messages"]
     reasoning = setup.get("reasoning")
-    if isinstance(reasoning, dict) and "thinking" in reasoning:
+    if not bare and isinstance(reasoning, dict) and "thinking" in reasoning:
         payload["chat_template_kwargs"] = {"enable_thinking": bool(reasoning["thinking"])}
     if seed is not None:
         payload["seed"] = seed
@@ -96,7 +113,13 @@ def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None,
 
 def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dict:
     """As for OpenRouter, with three differences: the server must name exactly the model
-    asked for, the cost is zero, and thinking left inside the answer is flagged."""
+    asked for, the cost is zero, and thinking left inside the answer is flagged. The answer
+    to a bare prompt carries its text as `text`; it is read as the same thing."""
+    choices = body.get("choices")
+    if (body.get("object") == "text_completion" and isinstance(choices, list) and choices
+            and all(isinstance(c, dict) for c in choices)):  # fmt: skip
+        body = {**body, "choices": [{**c, "message": {"role": "assistant", "content": c.get("text")}}
+                                    for c in choices]}  # fmt: skip
     out = openrouter.read({k: v for k, v in body.items() if k != "provider"},
                           {**setup, "inference_provider": None}, None, "sync")  # fmt: skip
     out["served_by"] = setup.get("api_provider")

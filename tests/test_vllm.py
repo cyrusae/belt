@@ -680,3 +680,72 @@ def test_a_lot_on_your_own_hardware_is_sent_many_at_a_time_unless_the_plan_says(
     assert other != plan_id
     with pytest.raises(approvals.NotAllowed, match="from 1 to 128"):
         approvals.create_plan(conn, "trial", [{"lot_id": gpu, "delivery": {"concurrency": 500}}], 5)
+
+
+# ---- a bare prompt for a base model ---------------------------------------------------------
+
+BASE = "allenai/OLMo-2-1124-7B"
+BASE_SETUP = {"api_provider": "modal_vllm", "model": BASE, "precision": "bf16",
+              "backend": "vllm 0.31.0", "sampling": {"temperature": 1.0}}  # fmt: skip
+PROMPT = "Poems about winter\n\n1.\nThe frost "  # ends in a space on purpose
+
+
+def continuing(text=" came early to the field"):
+    chat = serving(model=BASE)
+
+    def good(path: str) -> bytes:
+        if path != vllm.PROMPT_PATH:
+            return chat(path)
+        return json.dumps({
+            "id": "cmpl-1", "object": "text_completion", "model": BASE,
+            "choices": [{"index": 0, "finish_reason": "length", "text": text}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 6, "total_tokens": 15},
+        }).encode()  # fmt: skip
+    return good
+
+
+def poems(conn, n=3, setup=BASE_SETUP, params=None, **item):  # noqa: F811
+    items = [{"item_key": "winter", "sample_index": i, "prompt": PROMPT, **item} for i in range(n)]
+    return submit.submit_lot(conn, "trial", "scratch", "poems", setup, items,
+                             params or {"max_tokens": 60, "stop": ["\n\n2."]})["lot_id"]  # fmt: skip
+
+
+def test_a_bare_prompt_is_sent_as_it_is_and_its_continuation_kept(conn, world):  # noqa: F811
+    lot_id = poems(conn)
+    approve(conn, world, [{"lot_id": lot_id}])
+    with Hostile("ok", good=continuing()) as server:
+        endpoints.add(conn, "olmo", "modal_vllm", BASE, server.url)
+        done = go(lot_id, world)
+        sent = [json.loads(b) for _, path, b in server.requests if path == vllm.PROMPT_PATH]
+        assert not [1 for _, path, _ in server.requests if path == vllm.PATH]
+    assert len(sent) == 3 and (done["ok"], done["sealed"]) == (3, True)
+    assert sent[0]["prompt"] == PROMPT and "messages" not in sent[0]
+    assert "chat_template_kwargs" not in sent[0]
+    assert sent[0]["model"] == BASE and sent[0]["max_tokens"] == 60 and sent[0]["stop"] == ["\n\n2."]
+    assert sent[0]["temperature"] == 1.0
+    rows = conn.execute("SELECT r.response_text, r.finish_reason, r.extra->'flags', q.body FROM response r "
+                        "JOIN request q ON q.id = r.request_id").fetchall()  # fmt: skip
+    # Leading and trailing spaces are part of the text on both sides.
+    assert {r[0] for r in rows} == {" came early to the field"} and rows[0][3] == {"prompt": PROMPT}
+    assert rows[0][1] == "length" and "truncated" in rows[0][2]
+    assert count(conn, "SELECT count(DISTINCT request_hash) FROM request") == 3
+
+
+def test_a_bare_prompt_goes_only_where_it_can_and_asks_only_for_what_is_kept(conn, world):  # noqa: F811
+    for setup, why in (
+        ({"api_provider": "openrouter", "model": "vendor/model"}, "only to a vLLM server"),
+        ({"api_provider": "anthropic", "model": "claude-haiku-5-5"}, "only to a vLLM server"),
+    ):
+        with pytest.raises(submit.NotAllowed, match=why):
+            poems(conn, setup=setup)
+    with pytest.raises(submit.NotAllowed, match="both 'messages' and 'prompt'"):
+        poems(conn, messages=[{"role": "user", "content": "Hi"}])
+    with pytest.raises(submit.NotAllowed, match="cannot yet keep logprobs"):
+        poems(conn, params={"max_tokens": 60, "logprobs": True})
+    for bad in ("", 7, None):
+        with pytest.raises(submit.NotAllowed, match="'prompt' is text"):
+            submit.submit_lot(conn, "trial", "scratch", "poems", BASE_SETUP,
+                              [{"item_key": "a", "prompt": bad}], {"max_tokens": 5})  # fmt: skip
+    # A chat lot and a prompt lot on the same server each go to their own door.
+    assert vllm.path({"messages": []}) == vllm.PATH
+    assert vllm.input_tokens_at_most({"prompt": "abcd"}) == 2 + 8

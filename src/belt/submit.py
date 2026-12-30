@@ -135,6 +135,20 @@ def _messages(item: dict, where: str) -> list[dict]:
     return [{"role": m["role"], "content": m["content"]} for m in messages]
 
 
+def _body(item: dict, where: str) -> dict:
+    """What is asked: a conversation, or a bare prompt for a model to continue."""
+    if "prompt" not in item:
+        return {"messages": _messages(item, where)}
+    if "messages" in item:
+        raise NotAllowed(f"{where} has both 'messages' and 'prompt'. Give one: a conversation, "
+                         "or text for a base model to continue.")  # fmt: skip
+    prompt = item["prompt"]
+    if not isinstance(prompt, str) or not prompt:
+        raise NotAllowed(f"{where}: 'prompt' is text, and not empty.")
+    _storable(prompt, where)
+    return {"prompt": prompt}
+
+
 def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str, setup: dict,
                items: list[dict], params: dict | None = None,
                kind: str = "elicitation") -> dict:  # fmt: skip
@@ -142,6 +156,8 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
     returns the same lot.
 
     An item is {"item_key", "messages", optional "sample_index", "seed", "condition"}.
+    In place of "messages" an item may give "prompt": text sent as it is, with no chat
+    template, for a base model to continue. Only a server of the researcher's own takes one.
     `params` are lot-level settings that are not part of the subject, such as max_tokens.
     """
     params = dict(params or {})
@@ -191,10 +207,15 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
             if (key, sample) in seen:
                 raise NotAllowed(f"{where} repeats item_key {key!r} with sample_index {sample}.")
             seen.add((key, sample))
-            body = {"messages": _messages(item, where)}
+            body = _body(item, where)
             if seed is not None and not provider.SEED:
                 raise NotAllowed(f"{where} sets a seed, and {setup['api_provider']} takes none. Leave it "
                                  "out; use sample_index to ask the same thing again.")  # fmt: skip
+            if "prompt" in body:
+                asked = [k for k in getattr(provider, "NOT_WITH_PROMPT", ()) if params.get(k)]
+                if asked:
+                    raise NotAllowed(f"{where} is a bare prompt, and belt cannot yet keep "
+                                     f"{', '.join(asked)} for one. Leave them out of 'params'.")  # fmt: skip
             why_not = provider.unsendable(body)
             if why_not:
                 raise NotAllowed(f"{where} cannot be sent to {setup['api_provider']}: {why_not}.")

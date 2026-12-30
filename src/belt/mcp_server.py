@@ -209,6 +209,11 @@ async def submit_lot(project: str, protocol: str, order: str, setup: dict, items
     reject temperature, top_p and top_k, so leave "sampling" out unless the model takes them.
     items: [{"item_key": "...", "messages": [{"role": "user", "content": "..."}],
     "sample_index": 0}]. To ask the same thing again on purpose, use another sample_index.
+    For a base model on a vLLM server, give "prompt": "<text>" in place of "messages": it is
+    sent as it is, with no chat template, and the answer is the continuation alone (the
+    prompt is not repeated; spaces at either end are kept). To prefill, end the prompt with
+    the opening words. Only vLLM setups take a prompt, and not yet with logprobs or token ids.
+    A free OpenRouter model ("<id>:free") is an ordinary setup whose plan has a ceiling of 0.
     params: must set max_tokens. May set "logprobs": true, "top_logprobs": up to 20, and
     on a vLLM server "return_token_ids": true. Alternatives cost storage: 20 of them make
     an answer's stored size hundreds of times larger, so ask for as few as the analysis needs. The same content submitted again is the same lot."""

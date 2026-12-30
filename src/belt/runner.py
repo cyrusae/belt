@@ -102,6 +102,14 @@ def _clean(value, secret: str):
     return value
 
 
+def _address(via, s: Settings, request_body: dict) -> str:
+    """Where one request goes. A server of the researcher's own has two doors: one for a
+    conversation and one for a bare prompt."""
+    if getattr(via, "OWN_HARDWARE", False):
+        return s.url + via.path(request_body)
+    return s.url or via.URL
+
+
 def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, key: str,
           delivery: dict, mode: str = "sync") -> None:  # fmt: skip
     """Runs in a worker thread. Touches no database; fills in `work.tries`."""
@@ -116,7 +124,7 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
         started = datetime.now(UTC)
         retry_after = None
         try:
-            body = fetch_json("POST", s.url or via.URL, deadline_s=delivery["timeout_s"],
+            body = fetch_json("POST", _address(via, s, work.body), deadline_s=delivery["timeout_s"],
                               body=payload, headers=via.headers(key, setup),
                               max_bytes=room)  # fmt: skip
         except OutsideError as error:
@@ -647,7 +655,7 @@ def _begin(conn: psycopg.Connection, lot_id: int, s: Settings) -> tuple[int, dic
             seen = endpoints.check_served(endpoint, setup, key)
         except endpoints.NotServing as error:
             raise NotAllowed(str(error)) from error
-        s.url = endpoint["url"] + via.PATH
+        s.url = endpoint["url"]
     if not _lock(conn, lot_id):
         raise NotAllowed(f"Lot {lot_id} is already being run.")
     # Holding the lock means any other run of this lot marked as running is dead.

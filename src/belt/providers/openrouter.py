@@ -23,6 +23,8 @@ SEED = True
 NOT_SENDABLE = ("stream", "n", "tools", "tool_choice", "functions", "model", "messages",
                 "provider", "usage", "service_tier")  # fmt: skip
 MAX_TOKENS_SANE = 10_000_000
+BARE_PROMPT = ("it is a bare prompt, which belt sends only to a vLLM server of your own; "
+               "give 'messages' here")  # fmt: skip
 
 
 def headers(key: str, setup: dict) -> dict:
@@ -53,7 +55,9 @@ def _check_capture(params: dict, most: int = 20) -> None:
 
 
 def unsendable(request_body: dict) -> str | None:
-    """Why this request cannot be sent as it is, or None. OpenRouter takes what belt stores."""
+    """Why this request cannot be sent as it is, or None."""
+    if "prompt" in request_body:
+        return BARE_PROMPT
     return None
 
 
@@ -239,6 +243,7 @@ def input_tokens_at_most(request_body: dict) -> int:
     each message's wrapping. English runs near one per four bytes, so this is about double."""
     messages = request_body.get("messages", []) if request_body else []
     size = sum(len(str(m.get("content") or "").encode("utf-8", "replace")) for m in messages)
+    size += len(str((request_body or {}).get("prompt") or "").encode("utf-8", "replace"))
     return -(-size // 2) + 8 * len(messages) + 8
 
 

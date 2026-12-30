@@ -38,6 +38,8 @@ def _chars(body: dict | None) -> int:
                 content = " ".join(p.get("text", "") for p in content if isinstance(p, dict))
             total += len(str(content))
         return total
+    if isinstance(body.get("prompt"), str):
+        return len(body["prompt"])
     return len(json.dumps(body, ensure_ascii=False))
 
 
