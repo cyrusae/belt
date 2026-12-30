@@ -814,3 +814,49 @@ def test_a_bare_prompt_asking_for_no_alternatives_keeps_none():
     odd = _spoken(TOKENS, VALUES[:1], TOPS, IDS, PROMPT_IDS)
     got = vllm.read(odd, stored, None, top=2)
     assert got["status"] == "ok" and "logprobs" not in got and got["token_ids"] == IDS
+
+
+# ---- seeds belt draws -----------------------------------------------------------------------
+
+
+def test_one_base_gives_every_request_its_own_seed_and_the_same_ones_again(conn, world):  # noqa: F811
+    items = [{"item_key": k, "sample_index": i, "prompt": PROMPT} for k in ("winter", "spring")
+             for i in range(36)]  # fmt: skip
+    drawn = lambda order, base: submit.submit_lot(
+        conn, "trial", "scratch", order, BASE_SETUP, items, {"max_tokens": 60}, seed_base=base)
+    first = drawn("seeded", 20261231)
+    rows = conn.execute(
+        "SELECT li.item_key, li.sample_index, q.seed FROM lot_item li JOIN request q "
+        "ON q.id = li.request_id WHERE li.lot_id = %s", (first["lot_id"],)).fetchall()  # fmt: skip
+    assert len(rows) == 72 and all(0 <= seed < 2**31 for _, _, seed in rows)
+    assert all(seed == submit.seed_for(20261231, key, i) for key, i, seed in rows)
+    for key in ("winter", "spring"):  # no two samples of one item share a seed
+        assert len({seed for k, _, seed in rows if k == key}) == 36
+    assert count(conn, "SELECT seed_base FROM lot WHERE id = %s", first["lot_id"]) == 20261231
+    # The same base again is the same lot; another base is another lot with other seeds.
+    assert drawn("seeded", 20261231)["lot_id"] == first["lot_id"]
+    other = drawn("seeded", 7)
+    assert other["lot_id"] != first["lot_id"]
+    assert submit.seed_for(7, "winter", 0) != submit.seed_for(20261231, "winter", 0)
+    # The seed is what is sent.
+    approve(conn, world, [{"lot_id": first["lot_id"]}])
+    with Hostile("ok", good=continuing()) as server:
+        endpoints.add(conn, "olmo", "modal_vllm", BASE, server.url)
+        go(first["lot_id"], world)
+        sent = {json.loads(b)["seed"] for _, path, b in server.requests if path == vllm.PROMPT_PATH}
+    assert sent == {seed for _, _, seed in rows}
+
+
+def test_a_base_is_refused_where_it_cannot_mean_anything(conn, world):  # noqa: F811
+    one = [{"item_key": "a", "prompt": PROMPT}]
+    with pytest.raises(submit.NotAllowed, match="Give one or the other"):
+        submit.submit_lot(conn, "trial", "scratch", "s", BASE_SETUP, [{**one[0], "seed": 4}],
+                          {"max_tokens": 5}, seed_base=1)  # fmt: skip
+    with pytest.raises(submit.NotAllowed, match="takes no seed"):
+        submit.submit_lot(conn, "trial", "scratch", "s", {"api_provider": "anthropic",
+                          "model": "claude-haiku-5-5"}, [{"item_key": "a", "messages": [
+                              {"role": "user", "content": "Hi"}]}], {"max_tokens": 5}, seed_base=1)  # fmt: skip
+    for bad in (-1, 2**63, 1.5, "7", True):
+        with pytest.raises(submit.NotAllowed, match="'seed_base' is a whole number"):
+            submit.submit_lot(conn, "trial", "scratch", "s", BASE_SETUP, one, {"max_tokens": 5},
+                              seed_base=bad)  # fmt: skip

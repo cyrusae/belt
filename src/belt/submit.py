@@ -135,6 +135,19 @@ def _messages(item: dict, where: str) -> list[dict]:
     return [{"role": m["role"], "content": m["content"]} for m in messages]
 
 
+def seed_for(seed_base: int, item_key: str, sample_index: int) -> int:
+    """The seed belt draws for one request of a lot that gave a base.
+
+    Each item gets a starting number from the base and its key, and its samples count up
+    from there. So two samples of one item never share a seed, the same lot drawn again
+    from the same base gets the same seeds, and a seed fits in 31 bits, which every
+    server takes. Two different items may land on the same seed; that does no harm, since
+    what they ask differs.
+    """
+    start = int.from_bytes(hashlib.sha256(f"{seed_base}\x00{item_key}".encode()).digest()[:8], "big")
+    return (start + sample_index) % 2**31
+
+
 def _body(item: dict, where: str) -> dict:
     """What is asked: a conversation, or a bare prompt for a model to continue."""
     if "prompt" not in item:
@@ -151,7 +164,7 @@ def _body(item: dict, where: str) -> dict:
 
 def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str, setup: dict,
                items: list[dict], params: dict | None = None,
-               kind: str = "elicitation") -> dict:  # fmt: skip
+               kind: str = "elicitation", seed_base: int | None = None) -> dict:  # fmt: skip
     """Freeze a set of requests as a lot under an order. Submitting the same content again
     returns the same lot.
 
@@ -159,6 +172,8 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
     In place of "messages" an item may give "prompt": text sent as it is, with no chat
     template, for a base model to continue. Only a server of the researcher's own takes one.
     `params` are lot-level settings that are not part of the subject, such as max_tokens.
+    `seed_base` asks belt to draw every request's seed from that one number (seed_for);
+    the items then give none of their own.
     """
     params = dict(params or {})
     provider = providers.get((setup or {}).get("api_provider") if isinstance(setup, dict) else None)
@@ -170,6 +185,12 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
             provider.check_params(params)
         except ValueError as error:
             raise NotAllowed(str(error)) from error
+    if seed_base is not None:
+        if type(seed_base) is not int or not 0 <= seed_base < 2**63:
+            raise NotAllowed("'seed_base' is a whole number from 0.")
+        if provider is not None and not provider.SEED:
+            raise NotAllowed(f"{setup['api_provider']} takes no seed, so a lot for it has no "
+                             "seed_base. Leave it out; use sample_index to ask again.")  # fmt: skip
     limit = params.get("max_tokens")
     if type(limit) is not int or not 0 < limit <= 200_000:
         raise NotAllowed("'params' must set max_tokens (a whole number up to 200,000): it is "
@@ -204,6 +225,11 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
                 raise NotAllowed(f"{where}: sample_index is a whole number from 0.")
             if seed is not None and (type(seed) is not int or not 0 <= seed < 2**63):
                 raise NotAllowed(f"{where}: seed is a whole number.")
+            if seed_base is not None:
+                if seed is not None:
+                    raise NotAllowed(f"{where} sets a seed, and the lot gives a seed_base. Give "
+                                     "one or the other: belt draws the seeds, or you do.")  # fmt: skip
+                seed = seed_for(seed_base, key, sample)
             if (key, sample) in seen:
                 raise NotAllowed(f"{where} repeats item_key {key!r} with sample_index {sample}.")
             seen.add((key, sample))
@@ -243,9 +269,9 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
         created = lot is None
         if created:
             lot = conn.execute(
-                "INSERT INTO lot (order_id, content_hash, hash_scheme, params, n_items) "
-                "VALUES (%s, %s, %s, %s, %s) RETURNING id",
-                (order_id, lot_hash, HASH_SCHEME, json.dumps(params), len(rows)),
+                "INSERT INTO lot (order_id, content_hash, hash_scheme, params, n_items, seed_base) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (order_id, lot_hash, HASH_SCHEME, json.dumps(params), len(rows), seed_base),
             ).fetchone()
             for digest, sample, seed, body, key, condition in rows:
                 request_id = conn.execute(

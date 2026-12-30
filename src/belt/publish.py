@@ -106,7 +106,7 @@ def _lot(conn: psycopg.Connection, project_id: int, lot_id: int) -> dict:
         "SELECT l.id, l.content_hash, l.hash_scheme, l.params, l.n_items, l.sealed_at, o.slug, "
         "o.kind, o.facets, p.slug, p.label, s.route_model_id, s.api_provider, "
         "s.inference_provider, s.precision, s.backend, s.weights_revision, s.reasoning, "
-        's.sampling FROM lot l JOIN "order" o ON o.id = l.order_id JOIN protocol p '
+        's.sampling, l.seed_base FROM lot l JOIN "order" o ON o.id = l.order_id JOIN protocol p '
         "ON p.id = o.protocol_id JOIN setup s ON s.id = o.setup_id "
         "WHERE l.id = %s AND p.project_id = %s", (lot_id, project_id)).fetchone()  # fmt: skip
     if row is None:
@@ -116,7 +116,8 @@ def _lot(conn: psycopg.Connection, project_id: int, lot_id: int) -> dict:
     out = {k: _plain(v) for k, v in zip(keys, row[:11], strict=True)}
     out["setup"] = dict(zip(("model", "api_provider", "inference_provider", "precision",
                              "backend", "weights_revision", "reasoning", "sampling"),
-                            row[11:], strict=True))  # fmt: skip
+                            row[11:19], strict=True))  # fmt: skip
+    out["seed_base"] = row[19]
     return out
 
 
@@ -140,7 +141,7 @@ def build(conn: psycopg.Connection, project: str, lot_ids: list[int], out: Path)
                 "SELECT li.item_key, li.sample_index, li.condition, q.body, r.id, r.status, "
                 "r.response_text, r.reasoning_text, r.finish_reason, r.extra->'flags', "
                 "r.prompt_tokens, r.completion_tokens, cost_now(r), r.served_model, r.started_at, "
-                "r.logprobs, r.token_ids, r.extra->'prompt_token_ids', r.extra->'captured' "
+                "r.logprobs, r.token_ids, r.extra->'prompt_token_ids', r.extra->'captured', q.seed "
                 "FROM lot_item li LEFT JOIN request q ON q.id = li.request_id "
                 "LEFT JOIN response r ON r.id = COALESCE(li.source_response_id, (SELECT max(x.id) "
                 "FROM response x WHERE x.request_id = li.request_id AND x.status = 'ok')) "
@@ -148,7 +149,7 @@ def build(conn: psycopg.Connection, project: str, lot_ids: list[int], out: Path)
             inline = None
             for (key, sample, condition, body, rid, status, text, reasoning, finish, flags,
                  ptok, ctok, cost, served, started, logprobs, token_ids, prompt_ids,
-                 pointer) in rows:  # fmt: skip
+                 pointer, seed) in rows:  # fmt: skip
                 response = None
                 if rid is not None:
                     answered += 1
@@ -168,7 +169,7 @@ def build(conn: psycopg.Connection, project: str, lot_ids: list[int], out: Path)
                     elif pointer:
                         kept += 1
                 items.write(json.dumps({
-                    "item_key": key, "sample_index": sample, "condition": condition,
+                    "item_key": key, "sample_index": sample, "seed": seed, "condition": condition,
                     "messages": (body or {}).get("messages"),
                     **({"prompt": body["prompt"]} if "prompt" in (body or {}) else {}),
                     "response": response,
