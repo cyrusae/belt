@@ -212,8 +212,10 @@ def test_an_endpoint_lapses_and_only_a_person_can_register_one(conn, world):  # 
                           key_env=args["key_env"])  # fmt: skip
     with pytest.raises(ValueError):
         endpoints.add(conn, "pod-b", "openrouter", MODEL, "https://openrouter.ai")
-    # No route registers, lists or changes an endpoint.
-    assert not [path for path in app.openapi()["paths"] if "endpoint" in path.lower()]
+    # No route registers or changes an endpoint. One lists them, for reading only, and
+    # says neither where a server is nor where its key is kept.
+    assert {path: sorted(methods) for path, methods in app.openapi()["paths"].items()
+            if "endpoint" in path.lower()} == {"/endpoints": ["get"]}  # fmt: skip
 
 
 def test_the_limits_hold(conn, world):  # noqa: F811

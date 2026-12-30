@@ -27,6 +27,7 @@ from belt import (
     clients,
     corrections,
     db,
+    endpoints,
     estimate,
     grants,
     outbox,
@@ -498,6 +499,15 @@ def list_orders(project: str, conn: Conn, client: Reader, kind: str | None = Non
     """A project's orders with their setups and lot ids. Start here to find a lot."""
     _scope(client, project)
     return _read(reading.orders, conn, project, kind, contains, limit, offset)
+
+
+@router.get("/endpoints")
+def list_endpoints(conn: Conn, client: Reader) -> list[dict]:
+    """The servers of the researcher's own that may be sent to now. Never the address or
+    where the key is kept: an agent names a server by provider and model, not by address."""
+    return [{"name": e["name"], "api_provider": e["api_provider"], "model": e["model"],
+             "lapses_at": e["expires_at"].isoformat() if e["expires_at"] else None}
+            for e in endpoints.live(conn)]  # fmt: skip
 
 
 @router.get("/projects/{project}/spend")
