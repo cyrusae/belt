@@ -78,7 +78,22 @@ def draft_protocol(conn: psycopg.Connection, project: str, slug: str, spec: dict
     return row[0]
 
 
+SETUP_KEYS = ("api_provider", "model", "inference_provider", "precision", "backend",
+              "weights_revision", "reasoning", "sampling", "api_version")  # fmt: skip
+ITEM_KEYS = ("item_key", "messages", "prompt", "sample_index", "seed", "condition")
+
+
+def _only(given: dict, known: tuple, what: str) -> None:
+    """Refuse a key belt does not know. Dropping it would leave a misspelt setting doing
+    nothing, with nothing said."""
+    unknown = sorted(str(k)[:40] for k in given if k not in known)
+    if unknown:
+        raise NotAllowed(f"{what} has {', '.join(repr(k) for k in unknown)}, which belt does "
+                         f"not know. It takes: {', '.join(known)}.")  # fmt: skip
+
+
 def _setup(conn: psycopg.Connection, setup: dict) -> tuple[int, str]:
+    _only(setup, SETUP_KEYS, "The setup")
     provider = providers.get(setup.get("api_provider"))
     if provider is None:
         raise NotAllowed(f"api_provider must be one of {', '.join(providers.BY_NAME)}; those "
@@ -216,6 +231,7 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
             where = f"Item {n}"
             if not isinstance(item, dict):
                 raise NotAllowed(f"{where} is not an object.")
+            _only(item, ITEM_KEYS, where)
             key, sample = item.get("item_key"), item.get("sample_index", 0)
             seed = item.get("seed")
             if not isinstance(key, str) or not 0 < len(key) <= 200:

@@ -18,7 +18,7 @@ from typing import Annotated, Literal
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from belt import (
     approvals,
@@ -94,7 +94,15 @@ def _plan_project(conn: psycopg.Connection, plan_id: int) -> str:
     return row[0]
 
 
-class PlanLot(BaseModel):
+class Asked(BaseModel):
+    """What a client may send. A field belt does not know is refused, not dropped: a
+    misspelt setting, or one sent to an older belt, would otherwise do nothing and say
+    nothing."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class PlanLot(Asked):
     lot_id: int
     # Leave out to use belt's worst-case estimate for the lot.
     allocation_usd: Decimal | None = Field(default=None, ge=0)
@@ -115,7 +123,7 @@ class PlanLot(BaseModel):
     delivery: dict = {}
 
 
-class NewPlan(BaseModel):
+class NewPlan(Asked):
     project: str
     lots: list[PlanLot] = Field(min_length=1)
     ceiling_usd: Decimal = Field(ge=0)
@@ -125,7 +133,7 @@ class NewPlan(BaseModel):
     model: str | None = Field(default=None, max_length=120)  # self-reported by the agent
 
 
-class Cancel(BaseModel):
+class Cancel(Asked):
     reason: str = Field(min_length=1, max_length=1000)
 
 
@@ -282,20 +290,20 @@ def estimate_lot(lot_id: int, conn: Conn, client: Reader,
 # ---- new work, and sending it ---------------------------------------------------------------
 
 
-class NewProtocol(BaseModel):
+class NewProtocol(Asked):
     project: str
     slug: str
     spec: dict = {}
     role: Literal["elicitation", "instrument"] = "elicitation"
 
 
-class Registration(BaseModel):
+class Registration(Asked):
     label: Literal["scratch", "pilot", "main"]
     note: str | None = Field(default=None, max_length=1500)
     model: str | None = Field(default=None, max_length=120)
 
 
-class NewLot(BaseModel):
+class NewLot(Asked):
     project: str
     protocol: str
     order: str
@@ -534,7 +542,7 @@ def lot_repeats(lot_id: int, conn: Conn, client: Reader, examples: int = 5) -> d
 # ---- grants --------------------------------------------------------------------------------
 
 
-class NewGrant(BaseModel):
+class NewGrant(Asked):
     project: str
     protocol: str
     ceiling_usd: Decimal = Field(gt=0)
@@ -547,7 +555,7 @@ class NewGrant(BaseModel):
     model: str | None = Field(default=None, max_length=120)
 
 
-class NewCorrection(BaseModel):
+class NewCorrection(Asked):
     # Why it is being asked for; shown on the card.
     note: str = Field(min_length=1, max_length=1500)
     model: str | None = Field(default=None, max_length=120)

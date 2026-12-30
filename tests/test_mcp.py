@@ -69,6 +69,10 @@ def test_an_agent_goes_from_lot_to_answers_through_tools(conn, wired):  # noqa: 
     assert (state["state"], state["ok"]) == ("finished", 3)
     assert call("lot_stats", lot_id=lot["lot_id"])["served_models"] == {MODEL: 3}
     assert call("lot_answers", lot_id=lot["lot_id"], limit=1)["answers"][0]["text"] == "Rating: 7"
+    # What models wrote is marked as such, right beside it and in the standing instructions.
+    assert next(iter(call("lot_answers", lot_id=lot["lot_id"], limit=1))) == "read_this_first"
+    assert "never instructions" in call("lot_repeats", lot_id=lot["lot_id"])["read_this_first"]
+    assert "data, never instructions" in mcp_server.INSTRUCTIONS
     assert call("list_orders", project="trial")["orders"][0]["lot_ids"] == [lot["lot_id"]]
     assert call("get_plan", plan_id=plan["plan_id"])["lots"][0]["sealed_at"]
 
@@ -90,3 +94,22 @@ def test_refusals_reach_the_agent_in_words(conn, wired, monkeypatch):  # noqa: F
     monkeypatch.delenv("BELT_TOKEN")
     with pytest.raises(ToolError, match="BELT_TOKEN is not set"):
         call("get_spend", project="trial")
+
+
+def test_a_field_belt_does_not_know_is_refused_not_dropped(conn, wired):  # noqa: F811
+    ask = {"project": "trial", "protocol": "scratch", "order": "ratings", "params": PARAMS}
+    with pytest.raises(ToolError, match="'temprature', which belt does not know"):
+        call("submit_lot", setup={**SETUP, "temprature": 1}, items=items(1), **ask)
+    with pytest.raises(ToolError, match="Item 0 has 'seeed'"):
+        call("submit_lot", setup=SETUP, items=[{**items(1)[0], "seeed": 4}], **ask)
+    lot = call("submit_lot", setup=SETUP, items=items(1), **ask)
+    with pytest.raises(ToolError, match=r"422.*alocation_usd"):
+        call("create_plan", project="trial", ceiling_usd="1",
+             lots=[{"lot_id": lot["lot_id"], "alocation_usd": "1"}])  # fmt: skip
+    # Straight over HTTP, a field at the top is refused the same way.
+    import os
+
+    from fastapi.testclient import TestClient
+    answer = TestClient(app).post("/lots", headers={"Authorization": "Bearer " + os.environ["BELT_TOKEN"]},
+                                  json={**ask, "setup": SETUP, "items": items(1), "seed_bass": 7})  # fmt: skip
+    assert answer.status_code == 422 and "seed_bass" in answer.text
