@@ -3,6 +3,7 @@
 They need a Postgres server (docker compose up -d); without one they are skipped.
 """
 
+import atexit
 import json
 import os
 from pathlib import Path
@@ -16,21 +17,64 @@ from belt.importers.harness import Importer, classify, harness_request_hash
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "harness_smoke"
 
 
+_template: str | None = None
+
+
+def _migrated_template(admin) -> str:
+    """A database with every migration applied, made once per test run. Each test gets a
+    copy of it, which takes a fraction of the time of applying the migrations again."""
+    global _template
+    if _template is None:
+        name = f"belt_test_template_{os.getpid()}"
+        admin.execute(f"DROP DATABASE IF EXISTS {name}")
+        admin.execute(f"CREATE DATABASE {name}")
+        with psycopg.connect(db.dsn().rsplit("/", 1)[0] + "/" + name) as c:
+            db.migrate(c)
+        atexit.register(_drop, name)
+        _template = name
+    return _template
+
+
+def _drop(name: str) -> None:
+    try:
+        with psycopg.connect(db.dsn(), autocommit=True, connect_timeout=2) as admin:
+            admin.execute(f"DROP DATABASE IF EXISTS {name}")
+    except psycopg.Error:
+        pass
+
+
+_tables: str | None = None
+
+
 @pytest.fixture
 def conn():
+    """A migrated database with nothing in it. One database serves the whole run: it is
+    made from the template once and emptied before each test, which is much quicker than
+    making a new one each time."""
+    global _tables
     name = f"belt_test_{os.getpid()}"
     try:
         admin = psycopg.connect(db.dsn(), autocommit=True, connect_timeout=2)
     except psycopg.OperationalError:
         pytest.skip("no Postgres at BELT_DSN")
-    admin.execute(f"DROP DATABASE IF EXISTS {name}")
-    admin.execute(f"CREATE DATABASE {name}")
+    if _tables is None:
+        admin.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        admin.execute(f"CREATE DATABASE {name} TEMPLATE {_migrated_template(admin)}")
+        atexit.register(_drop, name)
+    admin.close()
     c = psycopg.connect(db.dsn().rsplit("/", 1)[0] + "/" + name)
-    db.migrate(c)
+    if _tables is None:
+        _tables = ", ".join(f'"{r[0]}"' for r in c.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' "
+            "AND tablename <> 'schema_migration'").fetchall())  # fmt: skip
+    else:
+        # Anything a killed child process left holding a lock would block the emptying.
+        c.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                  "WHERE datname = current_database() AND pid <> pg_backend_pid()")  # fmt: skip
+        c.execute(f"TRUNCATE {_tables} RESTART IDENTITY CASCADE")
+    c.commit()
     yield c
     c.close()
-    admin.execute(f"DROP DATABASE {name}")
-    admin.close()
 
 
 def count(conn, sql, *args):

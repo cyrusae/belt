@@ -660,3 +660,23 @@ def test_close_to_full_a_sealed_lot_gives_up_its_files_sooner_and_a_person_can_c
     assert captures.read(conn, ids[-1])["logprobs"] == LP  # and still comes back when read
     assert 0 < captures.volume_fullness(root) < 1 and captures.volume_fullness(tmp_path / "x") is None
     assert captures.main(["make-room", "--all-sealed"]) == 0
+
+
+def test_a_lot_on_your_own_hardware_is_sent_many_at_a_time_unless_the_plan_says(conn, world):  # noqa: F811
+    from tests.test_runner import lot_of
+
+    gpu, paid = lot(conn, order="gpu"), lot_of(conn, 2)
+    plan_id = approvals.create_plan(conn, "trial", [{"lot_id": gpu}, {"lot_id": paid}], 5)
+    sent = dict(conn.execute("SELECT lot_id, (delivery->>'concurrency')::int FROM plan_lot "
+                             "WHERE plan_id = %s", (plan_id,)).fetchall())  # fmt: skip
+    assert sent == {gpu: 32, paid: 4}
+    approvals.request_approval(conn, world, plan_id)
+    card = json.dumps(world.asks[-1])
+    assert "32 at a time" in card and "the default on your own hardware" in card
+    # The plan can still say otherwise, either way, and the limit is higher than it was.
+    other = approvals.create_plan(conn, "trial", [
+        {"lot_id": gpu, "delivery": {"concurrency": 2}},
+        {"lot_id": paid, "delivery": {"concurrency": 64}}], 5)  # fmt: skip
+    assert other != plan_id
+    with pytest.raises(approvals.NotAllowed, match="from 1 to 128"):
+        approvals.create_plan(conn, "trial", [{"lot_id": gpu, "delivery": {"concurrency": 500}}], 5)
