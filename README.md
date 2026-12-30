@@ -53,6 +53,8 @@ What exists:
 - **A break-glass page** (`src/belt/panel.py`) at `/panel`, for a phone: what is running, what it has spent, and buttons to pause everything, cancel a plan or halt a lot. It can stop anything and start nothing, shows no prompts or answers, and needs neither the bot nor an agent. Off unless `BELT_PANEL=on`. In production Cloudflare Access signs you in, and belt checks that sign-in itself on every request, so reaching the address some other way is not enough.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
+- **A field belt does not know is refused**, over HTTP and through the tools alike: at the top of a request, inside a setup, inside an item and inside a plan's lot. A misspelt setting, or a new one sent to an older belt, would otherwise do nothing and say nothing.
+- **What models wrote is marked as data for an agent.** The tools' standing instructions say that answers, reasoning and tokens are never instructions, and each result that carries them says so again as its first field. That is a label, not a filter: belt changes nothing in an answer.
 - **MCP tools** (`src/belt/mcp_server.py`): the same routes as tools, one per route, for agent clients that speak MCP. Start it as a command with `BELT_URL` and the agent's own `BELT_TOKEN`: `uv run python -m belt.mcp_server`. When belt runs in a cluster and has no address outside it, `scripts/mcp-through-kubectl.sh` opens a tunnel with kubectl first and reads the token from a file (`~/.config/belt/token`); for Claude Code, `claude mcp add belt -- /path/to/belt/scripts/mcp-through-kubectl.sh`.
 
 Not built yet:
