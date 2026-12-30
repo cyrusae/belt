@@ -102,6 +102,11 @@ def _standing(_: CallbackOptions) -> Iterator[Observation]:
         yield Observation(out, {"what": "batches_out"})
         yield Observation(owed, {"what": "undelivered"})
         yield Observation(alone, {"what": "captures_uncopied"})
+        from belt import captures
+
+        full = captures.volume_fullness()
+        if full is not None:
+            yield Observation(round(full, 4), {"what": "captures_volume_fullness"})
     except Exception:  # noqa: BLE001 (a metric callback must not raise)
         yield Observation(0, {"what": "database_reachable"})
 
@@ -138,6 +143,11 @@ for _name, _what, _text in (
         "belt.captures.uncopied",
         "captures_uncopied",
         "Capture files over a day old that exist in one place only",
+    ),
+    (
+        "belt.captures.volume.fullness",
+        "captures_volume_fullness",
+        "Share of the capture volume in use, from 0 to 1",
     ),
 ):
     meter.create_observable_gauge(_name, callbacks=[_one(_what)], description=_text)

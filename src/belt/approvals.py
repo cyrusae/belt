@@ -174,6 +174,7 @@ def create_plan(
         raise NotAllowed(f"These lots are not in project {project!r}: {missing}.")
     # belt's own figures for each lot. An allocation left out defaults to the worst case.
     lots = [dict(x) for x in lots]
+    claimed: dict = {}  # room for captures this plan's lots have asked for so far, by store
     for x in lots:
         x.setdefault("mode", "sync")
         if x["mode"] not in estimate.MODE_SHARE:
@@ -205,7 +206,7 @@ def create_plan(
                              "request_limit and token_limit are for lots on your own hardware.")  # fmt: skip
         else:
             x["request_limit"] = x["token_limit"] = None
-        _captures(conn, x, via)
+        _captures(conn, x, via, claimed)
         if x.get("allocation_usd") is None:
             if not x["estimate"]["priced"]:
                 route = x["estimate"]["route"]
@@ -270,7 +271,7 @@ def create_plan(
 # ---- the card ------------------------------------------------------------------------------
 
 
-def _captures(conn: psycopg.Connection, x: dict, via) -> None:
+def _captures(conn: psycopg.Connection, x: dict, via, claimed: dict) -> None:
     """Settle where a lot's log probabilities and token ids are kept and how much room
     they may take. They can dwarf the answers, so the room is approved like the money."""
     from belt import captures
@@ -307,15 +308,24 @@ def _captures(conn: psycopg.Connection, x: dict, via) -> None:
                          f"be stopped part way. Its storage limit must cover all of it: "
                          f"{captures.human(worst)}.")  # fmt: skip
     free = captures.free_bytes(conn, store)
+    if free is not None:
+        # What other plans have already been promised, and this plan's earlier lots, come
+        # out of what is free: two plans must not both be told the same room is theirs.
+        promised = captures.committed_bytes(conn, store) + claimed.get(store, 0)
+        free = max(free - promised, 0)
     if free is not None and min(limit, worst) > free * captures.SHARE_OF_FREE:
         where = "capture files' disk" if store == "files" else "database's volume"
         raise NotAllowed(
             f"{lot} could store up to {captures.human(min(limit, worst))} of {what}, and the "
-            f"{where} has {captures.human(free)} free. belt plans to fill at most half of what "
+            f"{where} has {captures.human(free)} free"
+            + (f" once the {captures.human(promised)} promised to other lots is set aside"
+               if promised else "")
+            + ". belt plans to fill at most half of what "
             "is free. Ask for fewer alternatives, set a lower storage_limit_bytes, "
             + ("or have the disk grown." if store == "files"
                else "keep them in files, or have the volume grown."))  # fmt: skip
     x["capture_store"], x["storage_limit"] = store, int(limit)
+    claimed[store] = claimed.get(store, 0) + min(int(limit), worst)
 
 
 def _plan_lots(conn: psycopg.Connection, plan_id: int) -> list[dict]:

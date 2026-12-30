@@ -14,11 +14,11 @@ WORKDIR /app
 # Dependencies first, so code edits reuse this layer from the builder's cache.
 # LICENSE and NOTICE are named in pyproject.toml, so the build needs them.
 COPY pyproject.toml uv.lock README.md LICENSE NOTICE ./
-RUN uv sync --frozen --no-dev --extra otel --no-install-project
+RUN uv sync --frozen --no-dev --extra otel --extra hf --no-install-project
 COPY src ./src
 # The schema, applied by `python -m belt.db` before the service starts.
 COPY migrations ./migrations
-RUN uv sync --frozen --no-dev --extra otel
+RUN uv sync --frozen --no-dev --extra otel --extra hf
 
 RUN useradd --uid 1000 --no-create-home belt
 USER 1000

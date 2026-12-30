@@ -349,8 +349,11 @@ def test_room_for_captures_is_part_of_the_plan(conn, world, monkeypatch, tmp_pat
     assert approvals.create_plan(conn, "trial", [
         {"lot_id": lot_id, "storage_limit_bytes": 9000, "delivery": {"retries": 1}}], 0)
     # What will not fit is refused: at most half of what is free.
-    monkeypatch.setattr(captures, "free_bytes", lambda conn, store: 10_000)
-    with pytest.raises(approvals.NotAllowed, match="has 10.0 KB free.*at most half"):
+    # (The plan already waiting for an answer has been promised its room; that comes off.)
+    promised = captures.committed_bytes(conn, "database")
+    assert promised > 0
+    monkeypatch.setattr(captures, "free_bytes", lambda conn, store: 10_000 + promised)
+    with pytest.raises(approvals.NotAllowed, match="has 10.0 KB free once.*at most half"):
         approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "storage_limit_bytes": 6000}], 0)
     assert approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "storage_limit_bytes": 4000}], 0)
     monkeypatch.undo()
@@ -531,3 +534,129 @@ esac
     monkeypatch.setenv("PATH", "/nonexistent")
     monkeypatch.setenv("BELT_CAPTURE_BACKUP", "other:place")
     assert "rclone is not installed" in captures.backup(conn)["failed"][0]["why"]
+
+
+def test_a_full_volume_gives_up_only_files_that_are_copied_finished_and_idle(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    _, parts, ids = files_run(conn, world, monkeypatch, tmp_path)
+    full = lambda: 0.9
+    old = __import__("time").time() + 30 * 86400  # as if a month had passed
+    # Full, but nothing is copied: nothing may go.
+    assert captures.make_room(conn, fullness=full, now=old) == {
+        "removed": 0, "freed_bytes": 0, "still_too_full": True}  # fmt: skip
+    first, second = tmp_path / "one", tmp_path / "two"
+    monkeypatch.setenv("BELT_CAPTURE_BACKUP", f"{first}, {second}")
+    assert captures.backup(conn)["copied"] == len(parts) * 2  # a copy in each place
+    # Copied, but written moments ago: still in use.
+    assert captures.make_room(conn, fullness=full)["removed"] == 0
+    # Not full: nothing goes, however old.
+    assert captures.make_room(conn, fullness=lambda: 0.5, now=old)["removed"] == 0
+    # Two copies are asked for and one place has lost its copy: stays.
+    monkeypatch.setattr(captures, "COPIES_NEEDED", 2)
+    conn.execute("UPDATE artifact_location SET gone_at = now() WHERE uri LIKE %s",
+                 (f"backup:{second}%",))  # fmt: skip
+    conn.commit()
+    assert captures.make_room(conn, fullness=full, now=old)["removed"] == 0
+    monkeypatch.setattr(captures, "COPIES_NEEDED", 1)
+
+    # Full, copied, finished and idle: the oldest go until there is room.
+    left = iter([0.9, 0.9, 0.6])
+    done = captures.make_room(conn, fullness=lambda: next(left, 0.6), now=old)
+    assert done["removed"] == 1 and done["freed_bytes"] > 0 and not done["still_too_full"]
+    assert not parts[0].exists() and parts[1].exists()
+    said = captures.status(conn)
+    assert said["kept_here"] == len(parts) - 1 and said["only_copy"] == 0
+    # Reading it brings it back, and it then counts as in use again.
+    assert captures.read(conn, ids[0])["logprobs"] == LP and parts[0].exists()
+    assert captures.status(conn)["kept_here"] == len(parts)
+    assert captures.make_room(conn, fullness=full)["removed"] == 0
+    assert captures.main(["make-room"]) == 0
+
+
+def test_a_lot_still_being_worked_on_keeps_its_files(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    root = tmp_path / "captures"
+    monkeypatch.setenv("BELT_CAPTURE_DIR", str(root))
+    monkeypatch.setenv("BELT_CAPTURE_BACKUP", str(tmp_path / "one"))
+    lot_id = capture_lot(conn, "lp", n=3)
+    each = captures.per_request({"logprobs": True, "top_logprobs": 3, "return_token_ids": True},
+                                40, vllm.input_tokens_at_most(
+                                    {"messages": [{"role": "user", "content": "Describe 0."}]}))  # fmt: skip
+    approve(conn, world, [{"lot_id": lot_id, "store_captures": "files",
+                           "storage_limit_bytes": each}])  # fmt: skip
+    with Hostile("ok", good=capturing()) as server:
+        register(conn, server)
+        assert go(lot_id, world)["state"] == "stopped_storage"  # one answered; not sealed
+    assert captures.backup(conn)["copied"] == 1
+    old = __import__("time").time() + 30 * 86400
+    assert captures.make_room(conn, fullness=lambda: 0.9, now=old)["removed"] == 0
+
+
+def test_an_answer_is_never_lost_because_its_capture_file_could_not_be_written(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.setenv("BELT_CAPTURE_DIR", str(tmp_path / "captures"))
+    lot_id = capture_lot(conn, "lp", n=4)
+    approve(conn, world, [{"lot_id": lot_id, "store_captures": "files"}])
+    real, calls = captures.Writer.write, []
+
+    def full_after_one(self, *args):
+        calls.append(1)
+        if len(calls) > 1:
+            raise OSError(28, "No space left on device")
+        return real(self, *args)
+
+    monkeypatch.setattr(captures.Writer, "write", full_after_one)
+    with Hostile("ok", good=capturing()) as server:
+        register(conn, server)
+        done = go(lot_id, world)
+        sent = len([1 for _, path, _ in server.requests if path == vllm.PATH])
+    # The one in flight when the disk filled is kept; nothing more was sent.
+    assert (done["state"], done["ok"], done["error"], done["not_sent"]) == (
+        "stopped_capture_files", 2, 0, 2) and sent == 2  # fmt: skip
+    assert "could not be written" in done["note"]
+    assert world.notices[-1]["title"].endswith("stopped at its limit")
+    first, second = conn.execute(
+        "SELECT response_text, logprobs, token_ids, extra FROM response ORDER BY id").fetchall()
+    assert first[1] is None and first[3]["captured"]["line"] == 1  # in its file
+    assert second[0] and captures.expand(second[1]) == LP and second[2] == list(range(40))
+    assert second[3]["flags"] == ["captures_kept_in_database"]
+    assert second[3]["prompt_token_ids"] == [1, 2, 3] and "captured" not in second[3]
+    assert captures.read(conn, count(conn, "SELECT max(id) FROM response"))["kept_in"] == "database"
+    assert count(conn, "SELECT count(*) FROM in_flight") == 0
+
+
+def test_two_plans_are_not_promised_the_same_room(conn, world, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(captures, "free_bytes", lambda conn, store: 20_000)
+    a, b = capture_lot(conn, "lp-a", n=1), capture_lot(conn, "lp-b", n=1)
+    # Each alone fits in half of what is free. Both in one plan do not.
+    with pytest.raises(approvals.NotAllowed, match="promised to other lots"):
+        approvals.create_plan(conn, "trial", [{"lot_id": a, "storage_limit_bytes": 8000},
+                                              {"lot_id": b, "storage_limit_bytes": 8000}], 0)  # fmt: skip
+    approve(conn, world, [{"lot_id": a, "storage_limit_bytes": 8000}])
+    assert captures.committed_bytes(conn, "database") == 8000
+    # Nor does a second plan, once the first has been approved.
+    with pytest.raises(approvals.NotAllowed, match=r"12\.0 KB free once the 8\.0 KB promised"):
+        approvals.create_plan(conn, "trial", [{"lot_id": b, "storage_limit_bytes": 8000}], 0)
+    assert approvals.create_plan(conn, "trial", [{"lot_id": b, "storage_limit_bytes": 5000}], 0)
+    # What a lot has stored comes off its promise, and a finished plan promises nothing.
+    with Hostile("ok", good=capturing()) as server:
+        register(conn, server)
+        go(a, world)
+    assert captures.committed_bytes(conn, "database") == 0
+    assert count(conn, "SELECT status FROM plan ORDER BY id LIMIT 1") == "completed"
+
+
+def test_close_to_full_a_sealed_lot_gives_up_its_files_sooner_and_a_person_can_clear_it(conn, world, monkeypatch, tmp_path):  # noqa: F811
+    root, parts, ids = files_run(conn, world, monkeypatch, tmp_path)
+    monkeypatch.setenv("BELT_CAPTURE_BACKUP", str(tmp_path / "one"))
+    captures.backup(conn)
+    in_two_days = __import__("time").time() + 2 * 86400
+    # Two days old: kept at 80% full, given up at 95%.
+    assert captures.make_room(conn, fullness=lambda: 0.8, now=in_two_days)["removed"] == 0
+    levels = iter([0.95, 0.95, 0.6])
+    assert captures.make_room(conn, fullness=lambda: next(levels, 0.6), now=in_two_days)["removed"] == 1
+    # A person asking for the volume to be cleared: everything sealed and copied goes,
+    # however empty the volume and however new the file.
+    done = captures.make_room(conn, fullness=lambda: 0.1, everything=True)
+    assert done["removed"] == len(parts) - 1 and not any(p.exists() for p in parts)
+    assert captures.status(conn)["kept_here"] == 0
+    assert captures.read(conn, ids[-1])["logprobs"] == LP  # and still comes back when read
+    assert 0 < captures.volume_fullness(root) < 1 and captures.volume_fullness(tmp_path / "x") is None
+    assert captures.main(["make-room", "--all-sealed"]) == 0

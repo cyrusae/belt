@@ -25,6 +25,13 @@ the capture directory is fetched back from its copy when it is next read.
     uv run python -m belt.captures register     (files a stopped belt left unregistered)
     uv run python -m belt.captures backup       (copy what has no checked copy yet)
     uv run python -m belt.captures status       (how many files, how many copied)
+    uv run python -m belt.captures make-room    (remove copied, unused files if it is full)
+    uv run python -m belt.captures make-room --all-sealed
+                                                (remove every copied file of a sealed lot now)
+
+When the capture volume is more than 70% full, files that have a checked copy, belong to
+a lot that is finished, and have not been written or fetched for 14 days are removed from
+it, oldest first. The copy is then the file; reading it brings it back.
 """
 
 from __future__ import annotations
@@ -193,10 +200,11 @@ class Writer:
         self.conn, self.run_id, self.lot_id, self.project_id = conn, run_id, lot_id, project_id
         self.root = root
         self.folder = Path(project) / f"lot-{lot_id}" / f"run-{run_id}"
-        (root / self.folder).mkdir(parents=True, exist_ok=True)
         self.part, self.line, self.written, self.file = 0, 0, 0, None
+        self.failed: str | None = None  # why a write failed, once one has
 
     def _open(self) -> None:
+        (self.root / self.folder).mkdir(parents=True, exist_ok=True)
         self.part += 1
         self.line = self.written = 0
         self.relative = self.folder / f"part-{self.part:04d}.jsonl.gz"
@@ -287,8 +295,15 @@ class BackupFailed(RuntimeError):
     pass
 
 
+def destinations() -> list[str]:
+    """Where copies go: one place, or several separated by commas."""
+    return [d.strip().rstrip("/") for d in (os.environ.get("BELT_CAPTURE_BACKUP") or "").split(",")
+            if d.strip()]  # fmt: skip
+
+
 def destination() -> str | None:
-    return (os.environ.get("BELT_CAPTURE_BACKUP") or "").rstrip("/") or None
+    found = destinations()
+    return ", ".join(found) if found else None
 
 
 def _is_directory(dest: str) -> bool:
@@ -334,14 +349,22 @@ def _copy_out(source: Path, dest: str, relative: str) -> str:
     return printed.split()[0].lower() if printed.split() else ""
 
 
-def backup(conn: psycopg.Connection, root: Path | None = None, dest: str | None = None,
-           limit: int = 50) -> dict:  # fmt: skip
-    """Copy capture files that have no checked copy at the destination, oldest first.
-    Returns how many were copied and what went wrong, if anything. A file whose copy does
-    not read back with the right hash is not recorded, and is tried again next time."""
-    root, dest = root or directory(), dest or destination()
-    if root is None or dest is None:
+def backup(conn: psycopg.Connection, root: Path | None = None, limit: int = 50) -> dict:
+    """Copy capture files to every destination where they have no checked copy yet, oldest
+    first. Returns how many copies were made and what went wrong, if anything. A copy that
+    does not read back with the right hash is not recorded, and is tried again next time."""
+    root, wanted = root or directory(), destinations()
+    if root is None or not wanted:
         return {"copied": 0, "failed": [], "note": "no capture directory or no destination"}
+    copied, failed = 0, []
+    for dest in wanted:
+        done = _backup_to(conn, root, dest, limit)
+        copied += done["copied"]
+        failed += done["failed"]
+    return {"copied": copied, "failed": failed}
+
+
+def _backup_to(conn: psycopg.Connection, root: Path, dest: str, limit: int) -> dict:
     rows = conn.execute(
         "SELECT a.id, a.sha256, loc.uri FROM artifact a JOIN artifact_location loc "
         "ON loc.artifact_id = a.id AND loc.uri LIKE 'capture://%%' AND loc.gone_at IS NULL "
@@ -383,7 +406,106 @@ def status(conn: psycopg.Connection) -> dict:
         "AND loc.uri LIKE 'capture://%%')"
     ).fetchone()
     return {"files": files, "with_a_checked_copy": copied, "only_copy": files - copied,
-            "bytes": int(size), "destination": destination()}  # fmt: skip
+            "bytes": int(size), "destination": destination(),
+            "kept_here": conn.execute(
+                "SELECT count(*) FROM artifact_location WHERE uri LIKE 'capture://%%' "
+                "AND gone_at IS NULL").fetchone()[0]}  # fmt: skip
+
+
+# ---- making room ----------------------------------------------------------------------------
+# The capture volume is where files are written and first read; the copies are where they
+# are kept. When the volume fills, files that are safely copied and no longer in use are
+# removed from it. Reading one later fetches it back from its copy.
+
+FULL_ABOVE = float(os.environ.get("BELT_CAPTURE_FULL_ABOVE") or 0.70)
+KEEP_HERE_DAYS = float(os.environ.get("BELT_CAPTURE_KEEP_DAYS") or 14)
+# Close to full, a sealed lot's files are given a day and not a fortnight: they come back
+# when read, and a full volume is the worse problem.
+PRESSURE_ABOVE = float(os.environ.get("BELT_CAPTURE_PRESSURE_ABOVE") or 0.90)
+PRESSURE_KEEP_DAYS = 1.0
+# How many checked copies a file needs elsewhere before it may leave the volume.
+COPIES_NEEDED = int(os.environ.get("BELT_CAPTURE_COPIES_BEFORE_REMOVAL") or 1)
+
+
+def volume_fullness(root: Path | None = None) -> float | None:
+    """The share of the capture volume in use, or None if there is none."""
+    root = root or directory()
+    if root is None or not root.is_dir():
+        return None
+    usage = shutil.disk_usage(root)
+    return usage.used / usage.total
+
+
+def committed_bytes(conn: psycopg.Connection, store: str) -> int:
+    """Room that plans already approved or asked for may still take in this store: each
+    lot's storage limit, less what it has stored so far."""
+    return int(conn.execute(
+        "SELECT COALESCE(sum(GREATEST(pl.storage_limit - COALESCE((SELECT sum(r.stored_bytes) "
+        "FROM run r WHERE r.plan_id = pl.plan_id AND r.lot_id = pl.lot_id), 0), 0)), 0) "
+        "FROM plan_lot pl JOIN plan p ON p.id = pl.plan_id "
+        "WHERE p.status IN ('pending', 'approved', 'paused') AND pl.capture_store = %s",
+        (store,)).fetchone()[0])  # fmt: skip
+
+
+def make_room(conn: psycopg.Connection, root: Path | None = None, fullness=None,
+              now: float | None = None, everything: bool = False) -> dict:  # fmt: skip
+    """Remove capture files from the volume, oldest first, until it is no fuller than
+    FULL_ABOVE. A file may go only if all of these hold:
+
+    - it has at least COPIES_NEEDED checked copies elsewhere;
+    - its lot is sealed, or no live plan covers the lot and nothing is running on it;
+    - nothing has written or restored it for KEEP_HERE_DAYS. Above PRESSURE_ABOVE that
+      shrinks to a day for a sealed lot's files.
+
+    However full the volume is, a file that fails any of these stays. `fullness()` gives
+    the share of the volume in use; it is a parameter so a test can say.
+
+    `everything` is for a person who wants the volume cleared: every file of a sealed
+    lot that has its copies goes, however empty the volume and however recent the file."""
+    import time
+
+    root = root or directory()
+    if root is None or not root.is_dir():
+        return {"removed": 0, "freed_bytes": 0, "note": "no capture directory"}
+    if fullness is None:
+        def fullness() -> float:
+            usage = shutil.disk_usage(root)
+            return usage.used / usage.total
+    if not everything and fullness() <= FULL_ABOVE:
+        return {"removed": 0, "freed_bytes": 0}
+    now = now or time.time()
+    rows = conn.execute(
+        "SELECT loc.id, loc.uri, a.bytes, l.sealed_at IS NOT NULL FROM artifact a "
+        "JOIN artifact_location loc "
+        "ON loc.artifact_id = a.id AND loc.uri LIKE 'capture://%%' AND loc.gone_at IS NULL "
+        "JOIN artifact_link k ON k.artifact_id = a.id AND k.lot_id IS NOT NULL "
+        "JOIN lot l ON l.id = k.lot_id WHERE (SELECT count(*) FROM artifact_location b "
+        "WHERE b.artifact_id = a.id AND b.uri LIKE 'backup:%%' AND b.verified_at IS NOT NULL "
+        "AND b.gone_at IS NULL) >= %s AND (l.sealed_at IS NOT NULL OR NOT EXISTS (SELECT 1 "
+        "FROM plan_lot pl JOIN plan p ON p.id = pl.plan_id WHERE pl.lot_id = l.id "
+        "AND p.status IN ('approved', 'paused'))) AND NOT EXISTS (SELECT 1 FROM run r "
+        "WHERE r.lot_id = l.id AND r.state IN ('running', 'submitted')) ORDER BY a.id",
+        (COPIES_NEEDED,),
+    ).fetchall()
+    removed = freed = 0
+    for location_id, uri, size, sealed in rows:
+        path = root / uri.removeprefix("capture://")
+        if everything:
+            if not sealed:
+                continue
+        else:
+            full = fullness()
+            if full <= FULL_ABOVE:
+                break
+            days = PRESSURE_KEEP_DAYS if sealed and full > PRESSURE_ABOVE else KEEP_HERE_DAYS
+            if path.is_file() and now - path.stat().st_mtime < days * 86400:
+                continue  # written or brought back recently: still in use
+        path.unlink(missing_ok=True)
+        conn.execute("UPDATE artifact_location SET gone_at = now() WHERE id = %s", (location_id,))
+        conn.commit()
+        removed += 1
+        freed += int(size or 0)
+    return {"removed": removed, "freed_bytes": freed, "still_too_full": fullness() > FULL_ABOVE}
 
 
 def restore(conn: psycopg.Connection, relative: str, root: Path) -> bool:
@@ -411,6 +533,9 @@ def restore(conn: psycopg.Connection, relative: str, root: Path) -> bool:
         partial.unlink(missing_ok=True)
         return False
     os.replace(partial, target)
+    conn.execute("UPDATE artifact_location SET gone_at = NULL WHERE uri = %s",
+                 ("capture://" + relative,))  # fmt: skip
+    conn.commit()
     return True
 
 
@@ -450,12 +575,21 @@ def read(conn: psycopg.Connection, response_id: int, root: Path | None = None) -
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if args not in (["register"], ["backup"], ["status"]):
-        print("usage: python -m belt.captures register | backup | status")
+    if args not in (["register"], ["backup"], ["status"], ["make-room"],
+                    ["make-room", "--all-sealed"]):  # fmt: skip
+        print("usage: python -m belt.captures register | backup | status | "
+              "make-room [--all-sealed]")  # fmt: skip
         return 1
     with db.connect() as conn:
         if args == ["register"]:
             print(f"registered {register_orphans(conn)} capture file(s)")
+            return 0
+        if args[0] == "make-room":
+            done = make_room(conn, everything="--all-sealed" in args)
+            print(f"removed {done['removed']} file(s) from the capture volume, "
+                  f"{human(done['freed_bytes'])}"
+                  + ("; it is still fuller than it should be: nothing else may go yet"
+                     if done.get("still_too_full") else ""))  # fmt: skip
             return 0
         if args == ["backup"]:
             if destination() is None:
@@ -466,9 +600,10 @@ def main(argv: list[str] | None = None) -> int:
             for f in done["failed"]:
                 print(f"  not copied: {f['file']}: {f['why']}")
         s = status(conn)
-        print(f"{s['files']} capture file(s), {human(s['bytes'])}; {s['with_a_checked_copy']} "
-              f"with a checked copy, {s['only_copy']} in one place only; "
-              f"destination: {s['destination'] or 'none set'}")  # fmt: skip
+        print(f"{s['files']} capture file(s), {human(s['bytes'])}; {s['kept_here']} on the "
+              f"capture volume; {s['with_a_checked_copy']} with a checked copy, "
+              f"{s['only_copy']} in one place only; copies go to: "
+              f"{s['destination'] or 'nowhere (none set)'}")  # fmt: skip
         return 1 if args == ["backup"] and done["failed"] else 0
 
 
