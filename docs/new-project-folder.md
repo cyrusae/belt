@@ -4,6 +4,21 @@ How to set up a folder for one study so that an agent started there can use belt
 The agent's own instructions come with the tools (the `guide` tool); this page is for the
 person setting the folder up.
 
+## Once per machine: a copy of belt that the tools run from
+
+The tools run whatever code is in the folder they are started from. If that is the folder
+you develop belt in, every study gets whichever branch happens to be checked out. Keep a
+second copy that only ever holds `main`, and start the tools from there:
+
+    git -C /path/to/belt worktree add --detach /path/to/belt-tools origin/main
+
+Bring it up to date after production has been updated, not before, so the tools never
+know a setting that the belt they talk to does not:
+
+    git -C /path/to/belt-tools fetch -q && git -C /path/to/belt-tools checkout -q --detach origin/main
+
+Below, `/path/to/belt-tools` is that copy.
+
 ## Once per project
 
 1. **Create the project** where belt runs (the name is lower-case letters, digits, `-`):
@@ -24,11 +39,11 @@ person setting the folder up.
 3. **Add belt's tools to the folder.** In the project folder:
 
        claude mcp add belt -e BELT_TOKEN_FILE=$HOME/.config/belt/my-study.token \
-         -- /path/to/belt/scripts/mcp-through-kubectl.sh
+         -- /path/to/belt-tools/scripts/mcp-through-kubectl.sh
 
    Claude Code keeps this for that folder only, so each project uses its own token and can
    see only its own project. Start a new session for the tools to appear. If belt has an
-   address of its own, use `uv run --project /path/to/belt python -m belt.mcp_server` with
+   address of its own, use `uv run --project /path/to/belt-tools python -m belt.mcp_server` with
    `BELT_URL` and `BELT_TOKEN` in place of the script.
 
 4. **Put the note below in the folder's `CLAUDE.md`**, filled in.
