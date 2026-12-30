@@ -89,6 +89,24 @@ def test_a_run_is_one_span_and_its_tries_are_counted_not_traced(conn, world):  #
     assert counted[("belt.database.reachable", ())] in (0, 1)
 
 
+def test_a_run_counts_as_sending_only_while_its_requests_go_out(conn, world):  # noqa: F811
+    """What holds a release back: a restart would interrupt the run."""
+    lot_id = lot_of(conn, 2)
+    approve(conn, world, [lot_id], concurrency=1, retries=0)
+    during = []
+
+    def answer(path, n):
+        telemetry._last = (0.0, [])  # or a reading up to five seconds old is served again
+        during.append(points()[("belt.runs.sending", ())])
+        return "ok"
+
+    with Hostile(answer, good=provider_good) as s:
+        go(s, lot_id)
+    telemetry._last = (0.0, [])
+    assert during == [1, 1]
+    assert points()[("belt.runs.sending", ())] == 0
+
+
 def test_json_logs_carry_the_trace(monkeypatch, capsys):
     monkeypatch.setenv("BELT_LOG_FORMAT", "json")
     root = logging.getLogger()

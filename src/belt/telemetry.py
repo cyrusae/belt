@@ -81,11 +81,12 @@ def _standing(_: CallbackOptions) -> Iterator[Observation]:
         with quiet(), db.connect() as conn:
             from belt import outbox
 
-            pending, paused, out = conn.execute(
+            pending, paused, out, sending = conn.execute(
                 "SELECT (SELECT count(*) FROM approval_request WHERE status = 'pending'), "
                 "(SELECT count(*) FROM plan_lot pl JOIN plan p ON p.id = pl.plan_id "
                 " WHERE pl.state = 'paused' AND p.status IN ('approved', 'paused')), "
-                "(SELECT count(*) FROM run WHERE state = 'submitted')"
+                "(SELECT count(*) FROM run WHERE state = 'submitted'), "
+                "(SELECT count(*) FROM run WHERE state = 'running')"
             ).fetchone()
             owed = outbox.waiting(conn)
             # Capture files closed more than a day ago that exist in one place only.
@@ -100,6 +101,7 @@ def _standing(_: CallbackOptions) -> Iterator[Observation]:
         yield Observation(pending, {"what": "approvals_pending"})
         yield Observation(paused, {"what": "lots_paused"})
         yield Observation(out, {"what": "batches_out"})
+        yield Observation(sending, {"what": "runs_sending"})
         yield Observation(owed, {"what": "undelivered"})
         yield Observation(alone, {"what": "captures_uncopied"})
         from belt import captures
@@ -122,7 +124,7 @@ _last: tuple[float, list[Observation]] = (0.0, [])
 
 
 def _cached(options: CallbackOptions) -> list[Observation]:
-    """One database read serves all four gauges of an export."""
+    """One database read serves all the gauges of an export."""
     global _last
     if time.monotonic() - _last[0] > 5:
         _last = (time.monotonic(), list(_standing(options)))
@@ -134,6 +136,9 @@ for _name, _what, _text in (
     ("belt.approvals.pending", "approvals_pending", "Questions waiting for a person"),
     ("belt.lots.paused", "lots_paused", "Lots belt paused that nobody has answered about"),
     ("belt.batches.out", "batches_out", "Runs with a batch still at the provider"),
+    # cyrusae/infra holds belt's releases while this is above zero, because a restart
+    # interrupts these runs (infrastructure/image-updates/belt.yaml).
+    ("belt.runs.sending", "runs_sending", "Runs a restart would interrupt"),
     (
         "belt.undelivered",
         "undelivered",
