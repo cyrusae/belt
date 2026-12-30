@@ -211,11 +211,6 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
             if seed is not None and not provider.SEED:
                 raise NotAllowed(f"{where} sets a seed, and {setup['api_provider']} takes none. Leave it "
                                  "out; use sample_index to ask the same thing again.")  # fmt: skip
-            if "prompt" in body:
-                asked = [k for k in getattr(provider, "NOT_WITH_PROMPT", ()) if params.get(k)]
-                if asked:
-                    raise NotAllowed(f"{where} is a bare prompt, and belt cannot yet keep "
-                                     f"{', '.join(asked)} for one. Leave them out of 'params'.")  # fmt: skip
             why_not = provider.unsendable(body)
             if why_not:
                 raise NotAllowed(f"{where} cannot be sent to {setup['api_provider']}: {why_not}.")

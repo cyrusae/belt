@@ -149,7 +149,9 @@ def compact(content: list) -> dict:
     if odd:
         out["bytes"] = odd
     if missing:
-        out["no_bytes"] = missing
+        # A server that sends no bytes at all sends none anywhere: say so once.
+        entries = len(content) + sum(len(e.get("top_logprobs") or []) for e in content)
+        out["no_bytes"] = "all" if len(missing) == entries else missing
     if any("logprob" not in e for e in content) or any(
             "logprob" not in a for e in content for a in e.get("top_logprobs") or []):  # fmt: skip
         return {"v": 0, "content": content}
@@ -163,11 +165,13 @@ def expand(stored) -> list | None:
         return stored
     if stored.get("v") == 0:
         return stored["content"]
-    odd, missing = stored.get("bytes") or {}, set(stored.get("no_bytes") or [])
+    odd, missing = stored.get("bytes") or {}, stored.get("no_bytes") or []
+    none_at_all = missing == "all"
+    missing = set() if none_at_all else set(missing)
 
     def one(token, logprob, key):
         entry = {"token": token, "logprob": logprob}
-        if key not in missing:
+        if not none_at_all and key not in missing:
             entry["bytes"] = odd[key] if key in odd else _bytes_of(token)
         return entry
 

@@ -740,8 +740,6 @@ def test_a_bare_prompt_goes_only_where_it_can_and_asks_only_for_what_is_kept(con
             poems(conn, setup=setup)
     with pytest.raises(submit.NotAllowed, match="both 'messages' and 'prompt'"):
         poems(conn, messages=[{"role": "user", "content": "Hi"}])
-    with pytest.raises(submit.NotAllowed, match="cannot yet keep logprobs"):
-        poems(conn, params={"max_tokens": 60, "logprobs": True})
     for bad in ("", 7, None):
         with pytest.raises(submit.NotAllowed, match="'prompt' is text"):
             submit.submit_lot(conn, "trial", "scratch", "poems", BASE_SETUP,
@@ -749,3 +747,70 @@ def test_a_bare_prompt_goes_only_where_it_can_and_asks_only_for_what_is_kept(con
     # A chat lot and a prompt lot on the same server each go to their own door.
     assert vllm.path({"messages": []}) == vllm.PATH
     assert vllm.input_tokens_at_most({"prompt": "abcd"}) == 2 + 8
+
+
+def _spoken(tokens, values, tops, ids, prompt_ids, text=None):
+    """A completions answer with log probabilities and token ids, as vLLM 0.36 gives them."""
+    offsets, at = [], 0
+    for t in tokens:
+        offsets.append(at)
+        at += len(t)
+    return {
+        "id": "cmpl-2", "object": "text_completion", "model": BASE,
+        "choices": [{"index": 0, "finish_reason": "stop", "text": text or "".join(tokens),
+                     "logprobs": {"text_offset": offsets, "token_logprobs": values,
+                                  "tokens": tokens, "top_logprobs": tops},
+                     "token_ids": ids, "prompt_token_ids": prompt_ids}],
+        "usage": {"prompt_tokens": len(prompt_ids), "completion_tokens": len(ids),
+                  "total_tokens": len(prompt_ids) + len(ids)},
+    }  # fmt: skip
+
+
+# The chosen token comes first; at the second position it is not among the two likeliest.
+TOKENS, VALUES = [" came", " late"], [-0.4, -5.5]
+TOPS = [{" came": -0.4, " fell": -1.9}, {" late": -5.5, " early": -0.2, " soon": -2.5}]
+IDS, PROMPT_IDS = [2643, 3389], [100257, 47, 78, 12116]
+
+
+def test_a_bare_prompt_keeps_log_probabilities_and_token_ids_in_the_one_shape(conn, world):  # noqa: F811
+    chat = serving(model=BASE)
+    answer = json.dumps(_spoken(TOKENS, VALUES, TOPS, IDS, PROMPT_IDS)).encode()
+    lot_id = poems(conn, n=1, params={"max_tokens": 60, "logprobs": True, "top_logprobs": 2,
+                                      "return_token_ids": True})  # fmt: skip
+    approve(conn, world, [{"lot_id": lot_id}])
+    with Hostile("ok", good=lambda path: answer if path == vllm.PROMPT_PATH else chat(path)) as server:
+        endpoints.add(conn, "olmo", "modal_vllm", BASE, server.url)
+        done = go(lot_id, world)
+        sent = json.loads(next(b for _, path, b in server.requests if path == vllm.PROMPT_PATH))
+    assert done["ok"] == 1
+    # One number at that door: how many alternatives. The chat pair is not sent.
+    assert sent["logprobs"] == 2 and "top_logprobs" not in sent and sent["return_token_ids"] is True
+    stored, ids, extra = conn.execute("SELECT logprobs, token_ids, extra FROM response").fetchone()
+    assert ids == IDS and extra["prompt_token_ids"] == PROMPT_IDS and extra["flags"] == []
+    # Read back in the chat shape: alternatives by likelihood, as many as were asked for.
+    assert captures.expand(stored) == [
+        {"token": " came", "logprob": -0.4, "top_logprobs": [
+            {"token": " came", "logprob": -0.4}, {"token": " fell", "logprob": -1.9}]},
+        {"token": " late", "logprob": -5.5, "top_logprobs": [
+            {"token": " early", "logprob": -0.2}, {"token": " soon", "logprob": -2.5}]},
+    ]  # fmt: skip
+    assert stored["no_bytes"] == "all"  # said once, not once per token
+    # Not kept twice.
+    first = extra["raw"]["choices"][0]
+    assert first["logprobs"] == runner.MOVED and first["token_ids"] == runner.MOVED
+    assert first["prompt_token_ids"] != PROMPT_IDS and first["text"] == " came late"
+
+
+def test_a_bare_prompt_asking_for_no_alternatives_keeps_none():
+    stored = {"route_model_id": BASE, "api_provider": "modal_vllm"}
+    sent = vllm.build(stored, {"prompt": PROMPT}, {"max_tokens": 9, "logprobs": True}, None)
+    assert sent["logprobs"] == 1  # that door will not take zero
+    got = vllm.read(_spoken(TOKENS, VALUES, TOPS, IDS, PROMPT_IDS), stored, None, top=0)
+    assert [e["top_logprobs"] for e in got["logprobs"]] == [[], []]
+    assert [e["logprob"] for e in got["logprobs"]] == VALUES
+    plain = vllm.build(stored, {"prompt": PROMPT}, {"max_tokens": 9}, None)
+    assert "logprobs" not in plain
+    # A shape belt does not know is not guessed at: the answer is kept, flagged by the runner.
+    odd = _spoken(TOKENS, VALUES[:1], TOPS, IDS, PROMPT_IDS)
+    got = vllm.read(odd, stored, None, top=2)
+    assert got["status"] == "ok" and "logprobs" not in got and got["token_ids"] == IDS

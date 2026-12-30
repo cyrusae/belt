@@ -88,8 +88,38 @@ def path(request_body: dict) -> str:
     return PROMPT_PATH if "prompt" in request_body else PATH
 
 
-# Not built for a bare prompt yet: the completions door answers these in another shape.
-NOT_WITH_PROMPT = ("logprobs", "top_logprobs", "return_token_ids")
+def _as_chat(choice: dict, top: int) -> dict:
+    """One choice from the completions door, in the shape the chat door uses.
+
+    Log probabilities arrive there as four lists side by side, with the alternatives at
+    each position as a mapping from token text to value: the chosen token first, then the
+    likeliest. Here each position becomes one entry with its alternatives in order of
+    likelihood, at most `top` of them, which is what the chat door gives and what was
+    asked for. Nothing is made up: the completions door sends no bytes, so none are kept.
+    Two alternatives spelled the same arrive as one, with the higher value; that is the
+    server's doing. `text_offset` is dropped: it is the running length of the tokens.
+    """
+    out = {**choice, "message": {"role": "assistant", "content": choice.get("text")}}
+    given = choice.get("logprobs")
+    if not isinstance(given, dict):
+        return out
+    tokens, values, tops = given.get("tokens"), given.get("token_logprobs"), given.get("top_logprobs")
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+    if not (isinstance(tokens, list) and isinstance(values, list) and tokens
+            and len(tokens) == len(values) and all(isinstance(t, str) for t in tokens)
+            and all(number(v) for v in values)):  # fmt: skip
+        return out  # not the shape belt knows: left where it came, in the raw answer
+    if not isinstance(tops, list) or len(tops) != len(tokens):
+        tops = [None] * len(tokens)
+    content = []
+    for token, value, alternatives in zip(tokens, values, tops, strict=True):
+        ranked = []
+        if isinstance(alternatives, dict) and all(number(v) for v in alternatives.values()):
+            ranked = sorted(alternatives.items(), key=lambda kv: -kv[1])[:top]
+        content.append({"token": token, "logprob": value,
+                        "top_logprobs": [{"token": t, "logprob": v} for t, v in ranked]})  # fmt: skip
+    out["logprobs"] = {"content": content}
+    return out
 
 
 def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None,
@@ -101,6 +131,11 @@ def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None,
     bare = "prompt" in request_body
     if bare:
         payload["prompt"] = request_body["prompt"]
+        # The completions door takes one number: how many alternatives. It will not take
+        # none, so belt asks for one and keeps only the chosen token's own value.
+        top = int(payload.pop("top_logprobs", 0) or 0)
+        if payload.pop("logprobs", False):
+            payload["logprobs"] = max(top, 1)
     else:
         payload["messages"] = request_body["messages"]
     reasoning = setup.get("reasoning")
@@ -111,15 +146,17 @@ def build(setup: dict, request_body: dict, lot_params: dict, seed: int | None,
     return payload
 
 
-def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dict:
+def read(body: dict, setup: dict, price: dict | None, mode: str = "sync", top: int = 0) -> dict:
     """As for OpenRouter, with three differences: the server must name exactly the model
     asked for, the cost is zero, and thinking left inside the answer is flagged. The answer
-    to a bare prompt carries its text as `text`; it is read as the same thing."""
+    to a bare prompt carries its text as `text`; it is read as the same thing. `top` is
+    how many alternatives the lot asked for."""
     choices = body.get("choices")
     if (body.get("object") == "text_completion" and isinstance(choices, list) and choices
             and all(isinstance(c, dict) for c in choices)):  # fmt: skip
-        body = {**body, "choices": [{**c, "message": {"role": "assistant", "content": c.get("text")}}
-                                    for c in choices]}  # fmt: skip
+        body = {**body, "choices": [_as_chat(c, top) for c in choices]}
+        if "prompt_token_ids" in choices[0]:  # the chat door gives these beside the choices
+            body["prompt_token_ids"] = choices[0]["prompt_token_ids"]
     out = openrouter.read({k: v for k, v in body.items() if k != "provider"},
                           {**setup, "inference_provider": None}, None, "sync")  # fmt: skip
     out["served_by"] = setup.get("api_provider")

@@ -119,7 +119,7 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
     # alternatives, on top of the ordinary cap.
     room = MAX_ANSWER_BYTES
     if payload.get("logprobs"):
-        room += int(lot_params.get("max_tokens") or 0) * (1 + int(payload.get("top_logprobs") or 0)) * 400
+        room += int(lot_params.get("max_tokens") or 0) * (1 + int(lot_params.get("top_logprobs") or 0)) * 400
     for attempt in range(1, delivery["retries"] + 2):
         started = datetime.now(UTC)
         retry_after = None
@@ -139,7 +139,9 @@ def _send(work: _Work, setup: dict, lot_params: dict, price: dict, s: Settings, 
             again = error.status in via.NOT_NOW or not error.reached
             retry_after = getattr(error, "retry_after", None)
         else:
-            answer = via.read(body, setup, price, mode)
+            more = ({"top": int(lot_params.get("top_logprobs") or 0)}
+                    if getattr(via, "OWN_HARDWARE", False) else {})  # fmt: skip
+            answer = via.read(body, setup, price, mode, **more)
             answer["raw"] = body
             refused = answer.pop("refused", None)
             if refused is not None:
@@ -388,6 +390,8 @@ def _without_captured(raw, t: dict):
         first = dict(choices[0])
         if t.get("logprobs") and "logprobs" in first:
             first["logprobs"] = MOVED
+        if t.get("prompt_token_ids") and "prompt_token_ids" in first:
+            first["prompt_token_ids"] = "kept beside this raw answer"
         if t.get("token_ids") and "token_ids" in first:
             first["token_ids"] = MOVED
         raw["choices"] = [first, *choices[1:]]

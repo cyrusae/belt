@@ -212,7 +212,8 @@ async def submit_lot(project: str, protocol: str, order: str, setup: dict, items
     For a base model on a vLLM server, give "prompt": "<text>" in place of "messages": it is
     sent as it is, with no chat template, and the answer is the continuation alone (the
     prompt is not repeated; spaces at either end are kept). To prefill, end the prompt with
-    the opening words. Only vLLM setups take a prompt, and not yet with logprobs or token ids.
+    the opening words. Only vLLM setups take a prompt. "logprobs", "top_logprobs" and
+    "return_token_ids" work for one as for a conversation and are read back in the same shape.
     A free OpenRouter model ("<id>:free") is an ordinary setup whose plan has a ceiling of 0.
     params: must set max_tokens. May set "logprobs": true, "top_logprobs": up to 20, and
     on a vLLM server "return_token_ids": true. Alternatives cost storage: 20 of them make
