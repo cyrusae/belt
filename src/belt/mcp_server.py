@@ -223,7 +223,8 @@ async def list_corrections() -> list[dict]:
 async def draft_protocol(project: str, slug: str, spec: dict | None = None,
                          role: str = "elicitation") -> dict:  # fmt: skip
     """Record a protocol as a draft. Nothing can be submitted under it until a person
-    registers it (request_registration)."""
+    registers it (request_registration). `role` is "elicitation" for getting answers from
+    the models studied, or "instrument" for scoring answers. Put the whole design in `spec`."""
     return await _call("POST", "/protocols",
                        {"project": project, "slug": slug, "spec": spec or {}, "role": role})  # fmt: skip
 

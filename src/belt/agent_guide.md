@@ -38,7 +38,8 @@ Your token is usually for one project. Another project's name is then refused.
 
 ## The sequence
 
-1. `draft_protocol(project, slug, spec)` then `request_registration(protocol_id, label)`.
+1. `draft_protocol(project, slug, spec)` (add `role="instrument"` if it is for scoring
+   answers and not for getting them) then `request_registration(protocol_id, label)`.
    Once per protocol. A card goes to the person; wait for their tap.
 2. `submit_lot(...)`, or `submit_lot_file(...)` for more than a few items, once per
    setup. Sends nothing.
@@ -96,7 +97,8 @@ last one. Answers from a pilot are never pooled with the main run's.
 
 ## Scoring answers with a model
 
-Scoring is a lot like any other, with its own protocol, setup, plan and approval:
+Scoring is a lot like any other, with its own protocol (`role="instrument"`, the rubric
+word for word in its `spec`), setup, plan and approval:
 
 1. `export_lot` the answers. A script builds one scoring item per answer from that file,
    with `kind="coding"` on the lot and `r<response_id>` as each `item_key`, so every score

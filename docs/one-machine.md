@@ -158,5 +158,6 @@ Your data stays, and is brought up to date if its layout changed. Make a backup 
 | `cannot write to the study folder` | Docker Desktop, Settings, Resources, File sharing: allow that folder. On Linux: `sudo chown -R 1000 <folder>`. |
 | `no provider key` | Put the key in `.env`, then `docker compose up -d`. |
 | The agent has no `belt` tools | Start `claude` inside the study folder. Type `/mcp` to see whether belt is connected. |
+| The agent must ask before every belt tool | The folder was not trusted. Close Claude Code, start `claude` there again and accept the folder. Allowing belt's tools is safe: none of them can approve. |
 | Forgotten passphrase, or a locked page | `docker compose exec belt python -m belt.local passphrase` |
 | Anything else | `docker compose logs belt --tail 50` shows what belt says. |
