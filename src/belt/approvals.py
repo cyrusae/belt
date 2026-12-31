@@ -253,9 +253,12 @@ def create_plan(
         ],
         ceiling_usd,
     )
+    # A plan that is over does not count: what was denied or lapsed may be asked for again,
+    # on a new card, which says what was decided before.
     existing = conn.execute(
-        "SELECT id FROM plan WHERE project_id = %s AND content_hash = %s", (project_id, digest)
-    ).fetchone()
+        "SELECT id FROM plan WHERE project_id = %s AND content_hash = %s "
+        "AND status IN ('draft', 'pending', 'approved', 'paused')", (project_id, digest)
+    ).fetchone()  # fmt: skip
     if existing:
         return existing[0]
     plan_id = conn.execute(
@@ -724,8 +727,9 @@ def request_approval(
     project_id, status, supersedes_id, requester = row
     if status != "draft":
         raise NotAllowed(
-            f"Plan {plan_id} is {status}, not a draft. A plan is asked about once; to change "
-            "what is approved, create a new plan that supersedes it."
+            f"Plan {plan_id} is {status}, not a draft. A plan is asked about once. To ask for "
+            "the same again after it lapsed or was refused, or to change what is approved, "
+            "create a new plan (with supersedes if this one is still live)."
         )
     routes = route_check(conn, plan_id) if route_check else None
     if routes and routes["blocking"]:
