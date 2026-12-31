@@ -81,8 +81,8 @@ def _spent(value) -> str:
 DELIVERY = {  # name: (default, least, most, how the card says it)
     "concurrency": (4, 1, 128, "{} at a time"),
     "pause_after": (5, 1, 1000, "pause after {} failures in a row"),
-    "retries": (2, 0, 5, "{} retries of a 'not now'"),
-    "timeout_s": (300, 1, 3600, "{} s per request"),
+    "retries": (2, 0, 5, "{} retries if busy"),
+    "timeout_s": (300, 1, 3600, "{} s each"),
 }
 DELIVERY_DEFAULTS = {name: spec[0] for name, spec in DELIVERY.items()}
 # A paid API is sent to a few requests at a time, out of caution with someone else's rate

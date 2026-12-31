@@ -136,7 +136,9 @@ Call `list_endpoints` to see which servers of the researcher's own are registere
   ceiling of 0, free models are limited to a few requests a minute and a number a day,
   and some keep what is sent. Expect some to fail; that is theirs, not yours to fix.
 - Pin `inference_provider` when the study needs one host; belt then refuses an answer
-  from any other. Left out, OpenRouter chooses and belt records who answered.
+  from any other. Left out, OpenRouter chooses and belt records who answered. Hosts serve
+  open models at different precisions, 4-bit to 16-bit, and the plan's card lists which. For
+  answers that will be compared or reported, pin one host.
 - `"reasoning"` is passed to OpenRouter as given, for models with a thinking setting.
 
 **Anthropic** (Claude, directly):

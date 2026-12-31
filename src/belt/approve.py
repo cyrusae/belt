@@ -266,7 +266,7 @@ def _in_lines(spec) -> list[str]:
     inside a long prompt shows as the sentence that changed and nothing is cut off."""
     out = []
     for line in json.dumps(spec or {}, indent=1, sort_keys=True, ensure_ascii=False).split("\n"):
-        for part in re.split(r"(?<=[.!?:;])\s+|\\n", line):
+        for part in re.split(r"(?<=[.!?])\s+|\\n", line):
             out += [part[i : i + 300] for i in range(0, len(part), 300)] or [""]
     return out
 
