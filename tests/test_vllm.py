@@ -116,7 +116,8 @@ def test_a_plan_bounds_such_a_lot_by_requests_and_tokens_and_shows_the_rate(conn
         approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "allocation_usd": 1}], 1)
     with pytest.raises(approvals.NotAllowed, match="whole number above zero"):
         approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "token_limit": 0}], 0)
-    plan_id = approvals.create_plan(conn, "trial", [{"lot_id": lot_id}], 0)
+    plan_id = approvals.create_plan(conn, "trial", [{"lot_id": lot_id}], 0,
+                                    note="to see it run")  # fmt: skip
     assert conn.execute("SELECT allocation_usd, request_limit, token_limit FROM plan_lot "
                         "WHERE plan_id = %s", (plan_id,)).fetchone() == (0, 3, 150)  # fmt: skip
     smaller = approvals.create_plan(conn, "trial", [{"lot_id": lot_id, "token_limit": 100}], 0)
@@ -133,6 +134,8 @@ def test_a_plan_bounds_such_a_lot_by_requests_and_tokens_and_shows_the_rate(conn
         approvals.request_approval(conn, world, plan_id)
     card = json.dumps(world.asks[-1])
     assert "3 requests, 150 output tokens" in card and "Own hardware" in card
+    # The hourly rate is one of the plan's facts. It does not take the place of the reason.
+    assert {"provenance": "fresh", "text": "to see it run"} in world.asks[-1]["why"]
     assert "limits, not dollars. Advisory: $1.89/hour on pod-a" in card
     assert '"runpod_vllm"' in card or "runpod_vllm" in card
 
