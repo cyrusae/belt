@@ -165,8 +165,8 @@ def _token_ok(token: str, action: str, target: str) -> bool:
 
 def _page(title: str, body: str, status: int = 200, again_s: int | None = None) -> HTMLResponse:
     """`again_s`: load the page again by itself after so many seconds."""
-    html = (f"<!doctype html><html lang=en><meta charset=utf-8>"
-            f"<meta name=viewport content='width=device-width,initial-scale=1'>"
+    html = ("<!doctype html><html lang=en><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
             + (f"<meta http-equiv=refresh content={again_s}>" if again_s else "")
             + f"<title>{escape(title)}</title><style>{STYLE}</style>"
             f"<h1>{escape(title)}</h1>{body}")  # fmt: skip
