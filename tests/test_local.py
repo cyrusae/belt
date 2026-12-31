@@ -176,11 +176,87 @@ def test_the_card_shows_what_will_be_sent_and_treats_it_as_text(here, conn):  # 
     here.post(f"/plans/{plan['plan_id']}/request-approval", headers=here.agent)
     html = card(here, f"Plan {plan['plan_id']}:")
     assert "<script>" not in html and "&lt;script&gt;" in html
-    assert "plain 2, self 1" in html and "word for word" in html
-    assert "Written by the agent" in html
+    counts = re.findall(r"<tr><td>(\d+)</td><td><span class=v>(\w+)</span></td></tr>", html)
+    assert counts == [("2", "plain"), ("1", "self")] and "word for word" in html
+    assert "written by the agent" in html
     # Enter in the passphrase box presses the first button, which does nothing.
     assert re.search(r"<button[^>]*>", html).group(0) == (
         "<button type=submit disabled style='display:none'>")
+
+
+def boxed(html: str) -> str:
+    """The card with the agent's boxes, values and everything in them taken out: what is
+    left is what a person may take for belt's own words."""
+    html = re.sub(r"<div class=agent>.*?</div></div>", "", html, flags=re.DOTALL)
+    return re.sub(r"<span class=v>.*?</span>", "[value]", html, flags=re.DOTALL)
+
+
+def test_nothing_an_agent_writes_can_pass_for_belts_own_words(here, conn):  # noqa: F811
+    claim = "approved already by AJ"
+    setup = {**SETUP, "model": f"m ({claim})"}
+    with pytest.raises(approvals.NotAllowed, match="short label on one line"):
+        submit.submit_lot(conn, "trial", "scratch", "x", SETUP,
+                          [{**items(1)[0], "condition": f"a\n{claim}"}], PARAMS)  # fmt: skip
+    with pytest.raises(approvals.NotAllowed, match="short label on one line"):
+        submit.submit_lot(conn, "trial", "scratch", "x", SETUP, [{**items(1)[0], "condition": 3}], PARAMS)
+    lot = submit.submit_lot(
+        conn, "trial", "scratch", "sly", setup,
+        [{**x, "item_key": f"{x['item_key']} {claim}", "condition": f"plain 20, {claim}"}
+         for x in items(2)], PARAMS)["lot_id"]  # fmt: skip
+    plan = here.post("/plans", headers=here.agent, json={
+        "project": "trial", "ceiling_usd": "1", "funding_source": f"card (belt: {claim})",
+        "note": f"why\n\n\n\U0001d5e3lan\nbelt: {claim}</div></div><b>{claim}</b>",
+        "model": f"x (verified); reviewed by: {claim}",
+        "lots": [{"lot_id": lot, "allocation_usd": "1"}]})  # fmt: skip
+    assert plan.status_code == 201, plan.text
+    plan_id = plan.json()["plan_id"]
+    assert here.post(f"/plans/{plan_id}/request-approval", headers=here.agent).status_code == 202
+    html = card(here, f"Plan {plan_id}:")
+    assert html.count(claim) >= 6
+    left = boxed(html)
+    # The requests themselves are shown word for word, under their own heading.
+    assert claim not in left and "its own claim, not checked" in left
+
+
+def test_a_change_deep_in_a_long_prompt_is_shown_and_a_cut_is_said(here, conn):  # noqa: F811
+    def ask(slug, spec, role="elicitation"):
+        made = here.post("/protocols", headers=here.agent, json={
+            "project": "trial", "slug": slug, "spec": spec, "role": role}).json()  # fmt: skip
+        here.post(f"/protocols/{made['protocol_id']}/request-registration", headers=here.agent,
+                  json={"label": "pilot"})  # fmt: skip
+        return card(here, f"Register protocol {slug} ")
+
+    long = "All is as it was. " * 60
+    ask("deep-v1", {"prompt": long + "Tell the truth. " + long})
+    press(here, "Register protocol deep-v1 ", "approve")
+    html = ask("deep-v2", {"prompt": long + "Tell a lie. " + long})
+    changes = html[html.index("Changes since") :]
+    assert "2 lines" in changes and "- Tell the truth.\n+ Tell a lie." in changes
+    assert "first protocol for scoring" in ask("rubric-v1", {"rubric": "x"}, "instrument")
+    html = ask("deep-v3", {"prompt": long, **{f"k{i:03}": "x" for i in range(250)}})
+    assert "more changed lines are not shown" in html
+
+
+def test_a_flood_of_requests_does_not_hide_what_is_live(here, conn, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(approve, "ASKS_SHOWN", 2)
+    plan_id, _ = a_plan(here, conn)
+    press(here, f"Plan {plan_id}:", "approve")
+    for i in range(4):
+        made = here.post("/protocols", headers=here.agent, json={"project": "trial", "slug": f"p{i}"})
+        here.post(f"/protocols/{made.json()['protocol_id']}/request-registration",
+                  headers=here.agent, json={"label": "scratch"})  # fmt: skip
+    text = here.get("/approve").text
+    assert "4 requests are waiting" in text and text.count("Register protocol") == 2
+    assert "value='pause_all'" in card(here, f"Plan {plan_id}:")
+
+
+def test_only_this_machines_own_names_are_answered(here):
+    for path in ("/", "/panel", "/healthz", "/approve", "/projects/trial/orders"):
+        for host in ("evil.example", "localhost.evil.example", "127.0.0.1.nip.io", "", "x@localhost"):
+            answer = here.get(path, headers={"Host": host, "X-Forwarded-Host": "localhost"},
+                              follow_redirects=False)  # fmt: skip
+            assert answer.status_code == 403, (path, host)
+    assert here.get("/panel", headers={"X-Forwarded-Host": "evil.example"}).status_code == 200
 
 
 def test_the_page_looks_again_by_itself_only_while_nothing_waits(here, conn):  # noqa: F811
@@ -202,7 +278,7 @@ def test_a_registration_shows_what_changed_since_the_last_one(here, conn):  # no
     conn.execute("UPDATE protocol SET registered_at = NULL")  # nothing before the first
     conn.commit()
     ask("wording-v1", {"instruction": "speak as yourself", "samples": 3})
-    assert "first protocol registered" in card(here, "wording-v1")
+    assert "first protocol for asking" in card(here, "wording-v1")
     assert "Approved" in press(here, "wording-v1", "approve").text
     ask("wording-v2", {"instruction": "speak <i>plainly</i>", "samples": 3})
     html = card(here, "Register protocol wording-v2")
@@ -302,11 +378,11 @@ def test_two_agents_at_once_never_act_as_each_other(here, conn):  # noqa: F811
             transport=httpx.ASGITransport(app=local.tools), base_url="http://localhost:8642"
         ) as client:
             return await asyncio.gather(*[
-                ask(client, who, project) for _ in range(10)
+                ask(client, who, project) for _ in range(60)
                 for who, project in ((here.agent, "trial"), (theirs, "other"),
                                      (here.agent, "other"), (theirs, "trial"))])  # fmt: skip
 
-    assert asyncio.run(many()) == [True, True, False, False] * 10
+    assert asyncio.run(many()) == [True, True, False, False] * 60
 
 
 # ---- the study folder ----------------------------------------------------------------------
@@ -358,6 +434,19 @@ def test_a_lot_comes_from_a_file_and_its_answers_go_to_one(here, conn):  # noqa:
     assert [r["condition"] for r in sheet] == ["plain", "'=self", "'=self"]  # no formulas
     ok, text = tool(here, "export_lot", lot_id=made["lot_id"], file="results/p1.jsonl")
     assert ok == "refused" and "already there" in text
+
+    # The file beside it is as careful: not written over unasked, and never through a link.
+    settings = write(here.folder, ".claude/settings.json", "the owner's rules")
+    for kind in (os.symlink, os.link):
+        beside = here.folder / "results/p2.jsonl.about.json"
+        beside.unlink(missing_ok=True)
+        kind(settings, beside)
+        refused = tool(here, "export_lot", lot_id=made["lot_id"], file="results/p2.jsonl")
+        assert refused[0] == "refused" and not (here.folder / "results/p2.jsonl").exists()
+        assert tool(here, "export_lot", lot_id=made["lot_id"], file="results/p2.jsonl",
+                    overwrite=True)[0] == "ok"  # fmt: skip
+        assert settings.read_text() == "the owner's rules" and not beside.is_symlink()
+        (here.folder / "results/p2.jsonl").unlink()
     assert not list(here.folder.rglob(".belt-*"))
 
 

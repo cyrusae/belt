@@ -583,7 +583,7 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
     if answered:
         head.append(_fact(f"{answered:,} requests", "Already answered", note="not sent again"))
     if funding:
-        head.append(_fact(funding, "Funding", "id"))
+        head.append(_fact(funding, "Funding", "id", "as the requester put it"))
     holds = sum(1 for x in lots if x["hold_after"])
     if holds:
         head.append(_fact(f"after {holds} lot(s) seal", "Stops for a look"))

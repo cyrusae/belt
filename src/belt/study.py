@@ -91,6 +91,12 @@ def _cell(value):
     return value
 
 
+def _put(temporary: str, path: Path) -> None:
+    """Move a finished file into place. A link that was there is replaced, not followed."""
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+
 def export(conn: psycopg.Connection, lot_id: int, name: str, overwrite: bool = False) -> dict:
     """Write a lot's items and the answer that counts for each, whole or not at all.
     `.jsonl` keeps everything, `.csv` is for a spreadsheet and leaves out the messages."""
@@ -98,8 +104,11 @@ def export(conn: psycopg.Connection, lot_id: int, name: str, overwrite: bool = F
     kind = path.suffix.lower()
     if kind not in (".jsonl", ".csv"):
         raise NotAllowed("Name the file .jsonl (everything) or .csv (for a spreadsheet).")
-    if path.exists() and not overwrite:
-        raise NotAllowed(f"{name[:80]!r} is already there. Give another name, or say overwrite.")
+    header = path.with_name(path.name + ".about.json")
+    for file in (path, header):
+        if os.path.lexists(file) and not overwrite:
+            raise NotAllowed(f"{file.name[:80]!r} is already there. Give another name, or say "
+                             "overwrite.")  # fmt: skip
     about = reading.about(conn, lot_id)
     lead = {"lot_id": lot_id, "order": about["order"], "model": about["setup"]["model"]}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -121,14 +130,15 @@ def export(conn: psycopg.Connection, lot_id: int, name: str, overwrite: bool = F
                     sheet.writerow([_cell(row.get(c)) for c in CSV_COLUMNS])
                 else:
                     out.write(json.dumps(row, ensure_ascii=False) + "\n")
-        os.chmod(temporary, 0o644)
-        os.replace(temporary, path)
+        _put(temporary, path)
+        about.update(items=rows, answered=answered)
+        handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".belt-", suffix=".json")
+        with open(handle, "w", encoding="utf-8") as out:
+            out.write(json.dumps(about, indent=2, ensure_ascii=False) + "\n")
+        _put(temporary, header)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
-    header = path.with_name(path.name + ".about.json")
-    about.update(items=rows, answered=answered)
-    header.write_text(json.dumps(about, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     root = directory().resolve()
     return {"lot_id": lot_id, "file": path.relative_to(root).as_posix(),
             "about": header.relative_to(root).as_posix(), "items": rows, "answered": answered,

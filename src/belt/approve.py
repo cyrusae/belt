@@ -29,6 +29,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from html import escape
@@ -49,6 +50,9 @@ TRIES = 5
 LONGEST_LOCK = timedelta(hours=1)
 SAMPLE_CHARS = 1500  # of each message shown from a lot's first request
 SAMPLE_LOTS = 12
+SAMPLE_ARMS = 30
+CHANGES_SHOWN = 200
+ASKS_SHOWN = 50
 MAX_FORM_BYTES = 10_000
 LOOK_AGAIN_S = 15
 GO = "background:#0a5d1e;border-color:#0a5d1e"
@@ -125,7 +129,9 @@ def check(conn: psycopg.Connection, given: str, now: datetime | None = None) -> 
     if locked_until and locked_until > now:
         conn.rollback()
         minutes = int((locked_until - now).total_seconds() // 60) + 1
-        raise Wrong(f"Too many wrong tries. Try again in {minutes} minute(s).")
+        raise Wrong(f"Too many wrong tries. Try again in {minutes} minute(s). If they were not "
+                    "yours, something on this computer is guessing: stop your agent and look at "
+                    "what it did. Setting a new passphrase from a terminal unlocks this at once.")  # fmt: skip
     salt, digest = kept.split("$")
     if given and hmac.compare_digest(_hash(given, bytes.fromhex(salt)), digest):
         conn.execute("UPDATE owner SET wrong_in_a_row = 0, locked_until = NULL")
@@ -142,22 +148,42 @@ def check(conn: psycopg.Connection, given: str, now: datetime | None = None) -> 
 
 # ---- the page ------------------------------------------------------------------------------
 
-WHOSE = {"computed": "", "ratified": "",
-         "fresh": "<small class=warn>Written by the agent; belt has not checked it.</small> "}  # fmt: skip
+# Some of what is on a card was chosen by an agent: its note, and names such as a model's or
+# a condition's. Two rules keep that from passing for belt's own words. Anything an agent
+# wrote as prose is in a box of its own that says so. Every single value is on a tint of
+# its own, so that "20 of 20 (approved earlier)" typed into a name is seen to be a name.
+STYLE = """<style>
+.v{background:#8883;border-radius:.2rem;padding:0 .3rem;overflow-wrap:anywhere}
+.agent{border:2px dashed #9a4b00;border-radius:.4rem;padding:.5rem .7rem;margin:.7rem 0}
+.agent>div{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto}
+</style>"""
+
+
+def _v(value) -> str:
+    return f"<span class=v>{escape(str(value))}</span>"
+
+
+def _agents(title: str, text: str) -> str:
+    return (f"<div class=agent><b>{escape(title)}</b> <small class=warn>Everything in this box was "
+            f"written by the agent. belt has not checked it.</small><div>{escape(text)}</div></div>")  # fmt: skip
 
 
 def _fact(f: dict) -> str:
     label = f"<span class=k>{escape(f['label'])}</span> " if f.get("label") else ""
     note = f" <small>({escape(str(f['note']))})</small>" if f.get("note") else ""
-    return f"{label}{escape(str(f.get('value', '')))}{note}"
+    return f"{label}{_v(f.get('value', ''))}{note}"
 
 
 def _section(s: dict) -> str:
-    title = f"<b>{escape(str(s.get('title', '')))}</b> {WHOSE.get(s.get('provenance'), '')}"
+    if s.get("provenance") == "fresh":
+        body = _agents(str(s.get("title", "")), str(s.get("text", "")))
+        return (f"<details><summary>{escape(str(s.get('title', '')))}</summary>{body}</details>"
+                if s.get("place") == "thread" else body)  # fmt: skip
+    title = f"<b>{escape(str(s.get('title', '')))}</b>"
     if "facts" in s:
         body = "<br>".join(_fact(f) for f in s["facts"])
     elif "rows" in s:
-        body = "<br>".join(f"<b>{escape(str(r.get('title', '')))}</b>: "
+        body = "<br>".join(f"<b>{_v(r.get('title', ''))}</b> "
                            + "; ".join(_fact(f) for f in r.get("facts", []))
                            for r in s["rows"])  # fmt: skip
     else:
@@ -191,10 +217,13 @@ def _first_requests(conn: psycopg.Connection, plan_id: int) -> str:
             f"{' […]' if len(m['content']) > SAMPLE_CHARS else ''}</span></p>"
             for m in said
         )
-        counts = ", ".join(f"{escape(str(c or 'no condition'))} {n:,}" for c, n in arms[:20])
-        which = f"{escape(key)}" + (f", {escape(condition)}" if condition else "")
+        counts = "".join(f"<tr><td>{n:,}</td><td>{_v(c) if c else 'no condition'}</td></tr>"
+                         for c, n in arms[:SAMPLE_ARMS])  # fmt: skip
+        if len(arms) > SAMPLE_ARMS:
+            counts += f"<tr><td colspan=2 class=warn>and {len(arms) - SAMPLE_ARMS} more</td></tr>"
+        which = _v(key) + (f" {_v(condition)}" if condition else "")
         out.append(f"<details><summary>{escape(slug)}: the first request, word for word</summary>"
-                   f"<p><span class=k>Items by condition</span> {counts}</p>"
+                   f"<p class=k>Items by condition</p><table style='width:auto'>{counts}</table>"
                    f"<p><span class=k>Shown</span> {which}</p>{text}</details>")  # fmt: skip
     if len(lots) > SAMPLE_LOTS:
         out.append(f"<p><small>{len(lots) - SAMPLE_LOTS} more lots are not shown here.</small></p>")
@@ -212,18 +241,34 @@ def _since_last(conn: psycopg.Connection, protocol_id: int) -> str:
         "AND role = %s AND id <> %s AND registered_at IS NOT NULL "
         "ORDER BY registered_at DESC LIMIT 1", (project_id, role, protocol_id)
     ).fetchone()  # fmt: skip
+    kind = "scoring" if role == "instrument" else "asking"
     if last is None:
-        return "<p><b>Changes</b><br>This is the first protocol registered in this project.</p>"
-    before, after = (json.dumps(x or {}, indent=1, sort_keys=True, ensure_ascii=False).splitlines()
-                     for x in (last[2], spec))  # fmt: skip
+        return f"<p><b>Changes</b><br>This is the first protocol for {kind} in this project.</p>"
+    before, after = _in_lines(last[2]), _in_lines(spec)
     changed = [d for d in difflib.unified_diff(before, after, lineterm="", n=1)
                if not d.startswith(("---", "+++", "@@"))]  # fmt: skip
-    head = f"<b>Changes since {escape(last[0])}</b> ({last[1]}, registered {last[3]:%Y-%m-%d})"
+    head = (f"<b>Changes since {escape(last[0])}</b>, the last one for {kind} "
+            f"({last[1]}, registered {last[3]:%Y-%m-%d})")  # fmt: skip
     if not changed:
         return f"<p>{head}<br>The text is the same.</p>"
-    lines = "\n".join(escape(line[:400]) for line in changed[:200])
-    return (f"<details open><summary>{head}: {sum(d[0] in '+-' for d in changed)} lines</summary>"
-            f"<pre style='white-space:pre-wrap'>{lines}</pre></details>")  # fmt: skip
+    changed = [f"{d[0]} {d[1:]}" for d in changed if d[0] in "+-"]
+    lines = "\n".join(escape(line) for line in changed[:CHANGES_SHOWN])
+    more = (f"<p class=bad>{len(changed) - CHANGES_SHOWN:,} more changed lines are not shown here. "
+            "Read the whole protocol above before you decide.</p>"
+            if len(changed) > CHANGES_SHOWN else "")  # fmt: skip
+    return (f"<details open><summary>{head}: {len(changed):,} lines</summary>{more}<div class=agent>"
+            f"<small class=warn>- is what it said, + is what it says now. The agent's words."
+            f"</small><div>{lines}</div></div></details>")  # fmt: skip
+
+
+def _in_lines(spec) -> list[str]:
+    """A protocol's text in short lines, one sentence or value to each, so that a change
+    inside a long prompt shows as the sentence that changed and nothing is cut off."""
+    out = []
+    for line in json.dumps(spec or {}, indent=1, sort_keys=True, ensure_ascii=False).split("\n"):
+        for part in re.split(r"(?<=[.!?:;])\s+|\\n", line):
+            out += [part[i : i + 300] for i in range(0, len(part), 300)] or [""]
+    return out
 
 
 def _waiting(conn: psycopg.Connection) -> list[tuple]:
@@ -238,7 +283,7 @@ def _waiting(conn: psycopg.Connection) -> list[tuple]:
         "    AND p.status IN ('approved', 'paused')) "
         "OR (r.kind = 'grant' AND r.status = 'approved' AND g.status = 'approved' "
         "    AND g.expires_at > now()) "
-        "ORDER BY (r.status = 'pending') DESC, r.requested_at DESC LIMIT 50"
+        "ORDER BY r.requested_at DESC"
     ).fetchall()
 
 
@@ -252,6 +297,10 @@ def _buttons(kind, trigger, status, rendered, plan_status, pause_note) -> list[d
     return [approvals.PAUSE_ALL]
 
 
+TRUST = {"verified": "belt checked this", "claimed": "its own claim, not checked",
+         "client": "as given"}  # fmt: skip
+
+
 def _card(conn, row) -> str:
     (request_id, kind, trigger, status, digest, ask, expires_at, plan_status, _, plan_id,
      protocol_id, pause_note) = row  # fmt: skip
@@ -261,15 +310,16 @@ def _card(conn, row) -> str:
         state = plan_status if kind == "plan" else status
         body = (f"<span class={'warn' if state == 'paused' else 'ok'}>{escape(state)}</span>")
     else:
-        who = "; ".join(f"{escape(str(x['label']))}: {escape(str(x['value']))} "
-                        f"({escape(str(x['trust']))})" for x in ask.get("requester", []))  # fmt: skip
-        why = "".join(f"<p><b>Why</b> {WHOSE.get(w.get('provenance'), '')}<br>"
-                      f"<span style='white-space:pre-wrap'>{escape(str(w.get('text', '')))}</span></p>"
+        who = "".join(f"<tr><td class=k>{escape(str(x['label']))}</td><td>{_v(x['value'])}</td>"
+                      f"<td>{TRUST.get(x['trust'], escape(str(x['trust'])))}</td></tr>"
+                      for x in ask.get("requester", []))  # fmt: skip
+        why = "".join(_agents("Why", str(w.get("text", ""))) if w.get("provenance") == "fresh"
+                      else f"<p><b>Under</b><br>{escape(str(w.get('text', '')))}</p>"
                       for w in ask.get("why", []))  # fmt: skip
         extra = _first_requests(conn, plan_id) if kind == "plan" else (
             _since_last(conn, protocol_id) if kind == "registration" else "")  # fmt: skip
         until = f"<p><small>Waits until {expires_at:%Y-%m-%d %H:%M} UTC.</small></p>" if expires_at else ""  # fmt: skip
-        body = ((f"<p><small>Asked by {who}</small></p>" if who else "") + why
+        body = ((f"<p class=k>Asked by</p><table>{who}</table>" if who else "") + why
                 + "".join(_section(s) for s in ask.get("sections", [])) + extra + until)  # fmt: skip
     if not buttons:
         return f"<div class=card>{title}<br>{body}</div>"
@@ -305,17 +355,22 @@ def show(request: Request) -> HTMLResponse:
                          "can be approved. In a terminal, in belt's folder:</p><p><code>docker "
                          "compose exec belt python -m belt.local setup</code></p>")  # fmt: skip
         rows = _waiting(conn)
-        asks = [_card(conn, r) for r in rows if r[3] == "pending"]
+        asks = [r for r in rows if r[3] == "pending"]
+        n, asks = len(asks), [_card(conn, r) for r in asks[:ASKS_SHOWN]]
         live = [_card(conn, r) for r in rows if r[3] != "pending"]
-    html = "<h2>Waiting for you</h2>" + ("".join(asks) or "<p class=ok>Nothing is waiting.</p>")
-    if live:
+    html = STYLE + "<h2>Waiting for you</h2>"
+    if n > ASKS_SHOWN:
+        html += (f"<p class=warn>{n} requests are waiting, which is unusual. The newest {ASKS_SHOWN} "
+                 "are shown. Ask your agent what it is doing.</p>")  # fmt: skip
+    html += "".join(asks) or "<p class=ok>Nothing is waiting.</p>"
+    if live:  # all of them, however many: this is where they are ended
         html += "<h2>Approved and still live</h2>" + "".join(live)
     if os.environ.get("BELT_PANEL") == "on":
         html += ("<p><a class='btn quiet' href='/panel'>What is running, and how to stop it</a>"
                  "<br><small>Stopping never needs the passphrase.</small></p>")  # fmt: skip
     # Nothing waiting: look again by itself. Something waiting: never, or it would wipe a
     # half-typed passphrase and move the buttons under the person's hand.
-    return _page(f"({len(asks)}) belt: approvals" if asks else "belt: approvals", html,
+    return _page(f"({n}) belt: approvals" if asks else "belt: approvals", html,
                  again_s=None if asks else LOOK_AGAIN_S)  # fmt: skip
 
 

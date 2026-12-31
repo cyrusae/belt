@@ -249,6 +249,11 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
             if (key, sample) in seen:
                 raise NotAllowed(f"{where} repeats item_key {key!r} with sample_index {sample}.")
             seen.add((key, sample))
+            condition = item.get("condition")
+            if condition is not None and (not isinstance(condition, str) or not condition.strip()
+                                          or len(condition) > 100 or not condition.isprintable()):  # fmt: skip
+                raise NotAllowed(f"{where}: 'condition' is a short label on one line, at most 100 "
+                                 "characters.")  # fmt: skip
             body = _body(item, where)
             if seed is not None and not provider.SEED:
                 raise NotAllowed(f"{where} sets a seed, and {setup['api_provider']} takes none. Leave it "

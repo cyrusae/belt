@@ -21,11 +21,13 @@ none, so it cannot choose the passphrase before its owner does.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import getpass
 import json
 import logging
 import os
+import re
 import sys
 from importlib.resources import files
 from pathlib import Path
@@ -33,6 +35,7 @@ from pathlib import Path
 import httpx2 as httpx
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.responses import JSONResponse, RedirectResponse
 from starlette.routing import Mount, Route
 
@@ -41,6 +44,7 @@ from belt.app import BodyLimit
 from belt.app import app as belt_app
 
 URL = "http://localhost"
+AT_ONCE = 16
 
 
 def port() -> str:
@@ -56,9 +60,11 @@ class Tools:
 
     def __init__(self):
         self.app = None
+        self.room = None
 
     @contextlib.asynccontextmanager
     async def running(self):
+        self.room = asyncio.Semaphore(AT_ONCE)
         self.app = mcp_server.server.streamable_http_app(
             streamable_http_path="/mcp", stateless_http=True, json_response=True,
             transport_security=TransportSecuritySettings(
@@ -77,11 +83,43 @@ class Tools:
         if known is None:
             refusal = JSONResponse({"detail": "Send your belt client token as a bearer token."}, 401)
             return await refusal(scope, receive, send)
-        mark = mcp_server.serving.set((token, httpx.ASGITransport(app=belt_app)))
+        mark = mcp_server.serving.set((token, Few(belt_app, self.room)))
         try:
             return await self.app(scope, receive, send)
         finally:
             mcp_server.serving.reset(mark)
+
+
+class Few(httpx.ASGITransport):
+    """Straight into belt, a few calls at a time. Each call holds a database connection,
+    and a client that sent hundreds at once would use up what the database allows."""
+
+    def __init__(self, inner, room: asyncio.Semaphore):
+        super().__init__(app=inner)
+        self.room = room
+
+    async def handle_async_request(self, request):
+        async with self.room:
+            return await super().handle_async_request(request)
+
+
+class OnlyHere:
+    """Answer only requests made to this machine by its own name. A web page elsewhere can
+    point a name of its own at this machine and have a browser here send requests; those
+    carry that name, and stop here. Nothing sits in front of belt on one machine, so a
+    header that claims to pass on another host's name is dropped."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            host = dict(scope["headers"]).get(b"host", b"").decode("latin-1").lower()
+            if re.sub(r":\d+$", "", host) not in ("localhost", "127.0.0.1", "[::1]"):
+                refusal = JSONResponse({"detail": "belt answers at http://localhost."}, 403)
+                return await refusal(scope, receive, send)
+            scope = {**scope, "headers": [h for h in scope["headers"] if h[0] != b"x-forwarded-host"]}
+        return await self.inner(scope, receive, send)
 
 
 tools = Tools()
@@ -115,6 +153,7 @@ app = Starlette(
         Mount("/", belt_app),
     ],
     lifespan=lifespan,
+    middleware=[Middleware(OnlyHere)],
 )
 
 

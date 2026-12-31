@@ -89,7 +89,8 @@ Type your passphrase and press the button for each. Then ask the agent what came
 | Ceiling | The most this plan can cost. belt stops before it. |
 | Worst case | What it would cost if every answer ran to its limit. |
 | Expected | A more likely figure. |
-| Written by the agent | A claim, not something belt worked out. Read it as one. |
+| A dashed box | Written by the agent. belt has not checked a word of it. |
+| A name on a grey tint | Exactly what was typed there, however it reads. |
 | Items by condition | How many requests each arm of the experiment gets. They should match. |
 | Changes since … | On a protocol: what differs from the last one you registered. |
 
@@ -113,11 +114,12 @@ be charged, and belt counts them.
 
 - **The record** is in a Docker volume. `docker compose down` keeps it. **`docker compose
   down -v` deletes it**, and so does resetting Docker Desktop.
-- **A backup** you can make at any time, into `backups` in your study folder:
+- **A backup** you can make at any time, into `backups` in belt's own folder:
 
       docker compose exec db pg_dump -U belt -Fc -f /backups/belt.dump belt
 
-  Copy that file somewhere else now and then. To put it back into a new, empty belt:
+  Copy that file somewhere else now and then, but not into the study folder: it holds
+  everything, your scrambled passphrase included. To put it back into a new, empty belt:
 
       docker compose stop belt
       docker compose exec db pg_restore -U belt -d belt --clean --if-exists /backups/belt.dump
@@ -128,7 +130,7 @@ be charged, and belt counts them.
   not for restoring.
 - **Check before you publish.** Some datasets forbid passing on their text, and models
   asked to play a part will say untrue things about real people. The study folder's
-  `.gitignore` keeps `lots`, `results`, `snapshots` and `backups` out of git for that reason.
+  `.gitignore` keeps `lots`, `results` and `snapshots` out of git for that reason.
 
 ## Getting a newer belt
 
