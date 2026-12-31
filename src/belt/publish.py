@@ -33,13 +33,13 @@ import json
 import shutil
 import tempfile
 from datetime import UTC, datetime
-from decimal import Decimal
 from importlib.metadata import version
 from pathlib import Path
 
 import psycopg
 
-from belt import captures, db
+from belt import captures, db, reading
+from belt.approvals import NotAllowed
 
 CARD = """---
 pretty_name: "{project}: lots {lots}"
@@ -93,32 +93,11 @@ def _api():
     return HfApi()
 
 
-def _plain(value):
-    if isinstance(value, Decimal):
-        return float(value)
-    if isinstance(value, datetime):
-        return value.isoformat()
-    return value
-
-
 def _lot(conn: psycopg.Connection, project_id: int, lot_id: int) -> dict:
-    row = conn.execute(
-        "SELECT l.id, l.content_hash, l.hash_scheme, l.params, l.n_items, l.sealed_at, o.slug, "
-        "o.kind, o.facets, p.slug, p.label, s.route_model_id, s.api_provider, "
-        "s.inference_provider, s.precision, s.backend, s.weights_revision, s.reasoning, "
-        's.sampling, l.seed_base FROM lot l JOIN "order" o ON o.id = l.order_id JOIN protocol p '
-        "ON p.id = o.protocol_id JOIN setup s ON s.id = o.setup_id "
-        "WHERE l.id = %s AND p.project_id = %s", (lot_id, project_id)).fetchone()  # fmt: skip
-    if row is None:
-        raise NotPublishable(f"Lot {lot_id} is not in this project.")
-    keys = ("lot_id", "content_hash", "hash_scheme", "params", "n_items", "sealed_at", "order",
-            "kind", "facets", "protocol", "protocol_label")  # fmt: skip
-    out = {k: _plain(v) for k, v in zip(keys, row[:11], strict=True)}
-    out["setup"] = dict(zip(("model", "api_provider", "inference_provider", "precision",
-                             "backend", "weights_revision", "reasoning", "sampling"),
-                            row[11:19], strict=True))  # fmt: skip
-    out["seed_base"] = row[19]
-    return out
+    try:
+        return reading.about(conn, lot_id, project_id)
+    except NotAllowed:
+        raise NotPublishable(f"Lot {lot_id} is not in this project.") from None
 
 
 def build(conn: psycopg.Connection, project: str, lot_ids: list[int], out: Path) -> list[dict]:
@@ -135,45 +114,20 @@ def build(conn: psycopg.Connection, project: str, lot_ids: list[int], out: Path)
         folder = out / f"lot-{lot_id}"
         (folder / "captures").mkdir(parents=True)
         answered = kept = 0
-        with gzip.open(folder / "items.jsonl.gz", "wt", encoding="utf-8") as items, \
-                conn.cursor(name=f"publish_{lot_id}") as rows:  # fmt: skip
-            rows.execute(
-                "SELECT li.item_key, li.sample_index, li.condition, q.body, r.id, r.status, "
-                "r.response_text, r.reasoning_text, r.finish_reason, r.extra->'flags', "
-                "r.prompt_tokens, r.completion_tokens, cost_now(r), r.served_model, r.started_at, "
-                "r.logprobs, r.token_ids, r.extra->'prompt_token_ids', r.extra->'captured', q.seed "
-                "FROM lot_item li LEFT JOIN request q ON q.id = li.request_id "
-                "LEFT JOIN response r ON r.id = COALESCE(li.source_response_id, (SELECT max(x.id) "
-                "FROM response x WHERE x.request_id = li.request_id AND x.status = 'ok')) "
-                "WHERE li.lot_id = %s ORDER BY li.id", (lot_id,))  # fmt: skip
+        with gzip.open(folder / "items.jsonl.gz", "wt", encoding="utf-8") as items:
             inline = None
-            for (key, sample, condition, body, rid, status, text, reasoning, finish, flags,
-                 ptok, ctok, cost, served, started, logprobs, token_ids, prompt_ids,
-                 pointer, seed) in rows:  # fmt: skip
-                response = None
-                if rid is not None:
-                    answered += 1
-                    response = {"response_id": rid, "status": status, "text": text,
-                                "reasoning": reasoning, "finish_reason": finish, "flags": flags,
-                                "prompt_tokens": ptok, "completion_tokens": ctok,
-                                "cost_usd": _plain(cost), "served_model": served,
-                                "started_at": _plain(started)}  # fmt: skip
-                    if logprobs is not None or token_ids is not None or prompt_ids is not None:
-                        # Kept in the database: written out in the capture files' own shape.
-                        inline = inline or gzip.open(folder / "captures" / "from-database.jsonl.gz",  # noqa: SIM115 (opened on first use, closed below)
-                                                     "wt", encoding="utf-8")  # fmt: skip
-                        inline.write(json.dumps({
-                            "response_id": rid, "logprobs": logprobs, "token_ids": token_ids,
-                            "prompt_token_ids": prompt_ids}, ensure_ascii=False) + "\n")  # fmt: skip
-                        kept += 1
-                    elif pointer:
-                        kept += 1
-                items.write(json.dumps({
-                    "item_key": key, "sample_index": sample, "seed": seed, "condition": condition,
-                    "messages": (body or {}).get("messages"),
-                    **({"prompt": body["prompt"]} if "prompt" in (body or {}) else {}),
-                    "response": response,
-                }, ensure_ascii=False) + "\n")  # fmt: skip
+            for item, kept_with in reading.every_item(conn, lot_id):
+                answered += item["response"] is not None
+                if kept_with["inline"] is not None:
+                    # Kept in the database: written out in the capture files' own shape.
+                    inline = inline or gzip.open(folder / "captures" / "from-database.jsonl.gz",  # noqa: SIM115 (opened on first use, closed below)
+                                                 "wt", encoding="utf-8")  # fmt: skip
+                    inline.write(json.dumps({"response_id": item["response"]["response_id"],
+                                             **kept_with["inline"]}, ensure_ascii=False) + "\n")  # fmt: skip
+                    kept += 1
+                elif kept_with["in_files"]:
+                    kept += 1
+                items.write(json.dumps(item, ensure_ascii=False) + "\n")
             if inline:
                 inline.close()
         # Kept in files: the files themselves, fetched back from their copy if need be.

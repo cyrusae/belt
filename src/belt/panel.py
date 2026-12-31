@@ -50,7 +50,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from belt import approvals, checkpoints, db, outbox
-from belt.bot import Bot, HttpBot
+from belt.bot import Bot, from_env
 from belt.outside import OutsideError, fetch_json
 
 router = APIRouter(include_in_schema=False)
@@ -176,13 +176,17 @@ def _money(value) -> str:
 
 
 def _bot() -> Bot | None:
-    if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
-        return HttpBot()
-    return None
+    return from_env()
+
+
+def _on_page() -> bool:
+    return os.environ.get("BELT_APPROVALS") == "page"
 
 
 def _bot_health() -> tuple[str, str]:
     """One quick look at the approval bot. It must not hold the page up."""
+    if _on_page():
+        return "ok", "approvals are asked for on this machine's own page"
     url = os.environ.get("BELT_BOT_URL")
     if not url:
         return "warn", "no approval bot is configured"
@@ -272,8 +276,9 @@ def _now(conn) -> str:
                         f"{doing}</small></td><td>{halt}</td></tr>")  # fmt: skip
         html.append(f"</table><a class=btn href='/panel/confirm?do=cancel&amp;plan={plan_id}'>"
                     f"Cancel plan {plan_id}</a></div>")  # fmt: skip
-    html.append("<p><small>Nothing here can start, resume or approve anything. That stays a "
-                "tap in Discord.</small></p>")  # fmt: skip
+    where = "on <a href='/approve'>the approvals page</a>" if _on_page() else "a tap in Discord"
+    html.append("<p><small>Nothing here can start, resume or approve anything. That stays "
+                f"{where}.</small></p>")  # fmt: skip
     return "".join(html)
 
 
@@ -312,7 +317,7 @@ def _recent(conn) -> str:
     ).fetchall()
     asks = conn.execute(
         "SELECT COALESCE(decided_at, requested_at), kind, trigger, status, plan_id, "
-        "CASE WHEN decided_via IN ('discord') THEN approver_name END FROM approval_request "
+        "CASE WHEN decided_via IN ('discord', 'page') THEN approver_name END FROM approval_request "
         "ORDER BY 1 DESC LIMIT 12"
     ).fetchall()
     rows = [(at, f"Run {run_id} of {slug}: {RUN_WORDS.get(state, state or 'unknown')}")
@@ -365,7 +370,7 @@ def confirm(request: Request, do: str, plan: str | None = None,
     _guard(request)
     target = _target(do, plan, lot)
     what = {"pause-all": "Pause every approved plan. Each resumes only by the Resume button "
-                         "on its card in Discord.",
+                         "on its card" + ("." if _on_page() else " in Discord."),
             "cancel": f"Cancel plan {plan} for good. Sending its lots again needs a new plan "
                       "and a new approval.",
             "halt": f"Halt this one lot under plan {plan}. The plan's other lots carry on. "

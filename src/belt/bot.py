@@ -117,3 +117,15 @@ class HttpBot:
         return _ids(self._call("POST", f"/v1/messages/{message_id}/thread",
                                {"channel_id": channel_id, "sections": sections}),
                     ("thread_id",))  # fmt: skip
+
+
+def from_env() -> Bot | None:
+    """Whoever carries belt's questions to a person here: the approval bot, belt's own
+    page (belt on one machine; see approve.py), or nobody."""
+    if os.environ.get("BELT_APPROVALS") == "page":
+        from belt.approve import PageBot
+
+        return PageBot()
+    if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
+        return HttpBot()
+    return None

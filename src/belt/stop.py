@@ -16,18 +16,14 @@ There is no resume here on purpose. A paused plan resumes by its Resume button.
 from __future__ import annotations
 
 import argparse
-import os
 
-from belt import approvals, db
-from belt.bot import HttpBot
+from belt import approvals, bot, db
 
 WHO = {"client": "the owner, from the command line"}
 
 
 def _bot():
-    if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
-        return HttpBot()
-    return None
+    return bot.from_env()
 
 
 def status(conn) -> list[str]:

@@ -34,9 +34,10 @@ from belt import (
     reading,
     routes,
     runner,
+    study,
     submit,
 )
-from belt.bot import Bot, BotError, HttpBot
+from belt.bot import Bot, BotError, from_env
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -50,10 +51,11 @@ def get_conn() -> Iterator[psycopg.Connection]:
 
 
 def get_bot() -> Bot:
-    if not os.environ.get("BELT_BOT_URL") or not os.environ.get("BELT_BOT_TOKEN"):
+    bot = from_env()
+    if bot is None:
         raise HTTPException(503, "The approval bot is not configured (BELT_BOT_URL, "
                                  "BELT_BOT_TOKEN), so belt cannot ask for approval.")  # fmt: skip
-    return HttpBot()
+    return bot
 
 
 Conn = Annotated[psycopg.Connection, Depends(get_conn)]
@@ -360,6 +362,49 @@ def submit_lot(body: NewLot, conn: Conn, client: Writer) -> dict:
                                  body.items, body.params, body.kind, body.seed_base)  # fmt: skip
     except approvals.NotAllowed as refusal:
         raise HTTPException(422, str(refusal)) from refusal
+
+
+class NewLotFile(Asked):
+    project: str
+    protocol: str
+    order: str
+    setup: dict
+    items_file: str = Field(min_length=1, max_length=400)
+    params: dict = {}
+    kind: Literal["elicitation", "coding", "probe", "calibration"] = "elicitation"
+    seed_base: int | None = None
+
+
+class Export(Asked):
+    file: str = Field(min_length=1, max_length=400)
+    overwrite: bool = False
+
+
+@router.post("/lots/from-file", status_code=201)
+def submit_lot_file(body: NewLotFile, conn: Conn, client: Writer) -> dict:
+    """Freeze a lot whose items are in a JSON Lines file in the study folder. The same as
+    submitting them; sends nothing and asks nobody. Only where belt has a study folder."""
+    _scope(client, body.project)
+    try:
+        items, digest = study.read_items(body.items_file)
+        made = submit.submit_lot(conn, body.project, body.protocol, body.order, body.setup,
+                                 items, body.params, body.kind, body.seed_base)  # fmt: skip
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(422, str(refusal)) from refusal
+    return {**made, "items_file": body.items_file, "items_file_sha256": digest}
+
+
+@router.post("/lots/{lot_id}/export", status_code=201)
+def export_lot(lot_id: int, body: Export, conn: Conn, client: Writer) -> dict:
+    """Write a lot's items and answers to a file in the study folder."""
+    _scope(client, _lot_project(conn, lot_id))
+    try:
+        return study.export(conn, lot_id, body.file, body.overwrite)
+    except approvals.NotAllowed as refusal:
+        raise HTTPException(422, str(refusal)) from refusal
+    except OSError as error:
+        raise HTTPException(500, "The file could not be written in the study folder: "
+                                 f"{error.strerror or type(error).__name__}.") from error  # fmt: skip
 
 
 def _lot_project(conn: psycopg.Connection, lot_id: int) -> str:

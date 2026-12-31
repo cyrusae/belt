@@ -949,7 +949,8 @@ def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None)
                                            _standing(conn, kind, plan_id)))  # fmt: skip
         new = "approved" if action == "approve" else "denied"
         _decide(conn, request_id, new, tap["user_id"], tap.get("user_name"), now,
-                amount=numbers.get("ceiling_usd") if new == "approved" else None)  # fmt: skip
+                amount=numbers.get("ceiling_usd") if new == "approved" else None,
+                via=tap.get("via", "discord"))  # fmt: skip
         _set_target(conn, kind, plan_id, protocol_id, new, numbers)
         detail = None
         if new == "approved" and kind == "plan":
@@ -986,11 +987,12 @@ def _standing(conn, kind: str, plan_id: int | None) -> list[dict]:
     return {"approved": [PAUSE_ALL], "paused": [RESUME]}.get(status, [])
 
 
-def _decide(conn, request_id, status, user_id, user_name, now, amount=None) -> None:
+def _decide(conn, request_id, status, user_id, user_name, now, amount=None,
+            via="discord") -> None:  # fmt: skip
     conn.execute(
         "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = %s, "
         "approver = %s, approver_name = %s, amount_approved = %s WHERE id = %s",
-        (status, now, "discord" if user_id else "expiry", user_id, user_name, amount, request_id),
+        (status, now, via if user_id else "expiry", user_id, user_name, amount, request_id),
     )
 
 

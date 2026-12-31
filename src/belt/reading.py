@@ -7,6 +7,7 @@ runner uses to decide a request needs no sending.
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 
 import psycopg
@@ -220,3 +221,69 @@ def spend(conn: psycopg.Connection, project: str) -> dict:
             "by_provider_and_source": [
                 {"api_provider": a, "cost_source": b, "tries": n,
                  "cost_usd": f"{Decimal(c):.6f}"} for a, b, n, c in rows]}  # fmt: skip
+
+
+def _plain(value):
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return value
+
+
+def about(conn: psycopg.Connection, lot_id: int, project_id: int | None = None) -> dict:
+    """What a lot is, for a file that leaves belt: its order, protocol and whole setup."""
+    row = conn.execute(
+        "SELECT l.id, l.content_hash, l.hash_scheme, l.params, l.n_items, l.sealed_at, o.slug, "
+        "o.kind, o.facets, p.slug, p.label, s.route_model_id, s.api_provider, "
+        "s.inference_provider, s.precision, s.backend, s.weights_revision, s.reasoning, "
+        's.sampling, l.seed_base FROM lot l JOIN "order" o ON o.id = l.order_id JOIN protocol p '
+        "ON p.id = o.protocol_id JOIN setup s ON s.id = o.setup_id "
+        "WHERE l.id = %s AND (%s::bigint IS NULL OR p.project_id = %s)",
+        (lot_id, project_id, project_id)).fetchone()  # fmt: skip
+    if row is None:
+        raise NotAllowed(f"There is no lot {lot_id}.")
+    keys = ("lot_id", "content_hash", "hash_scheme", "params", "n_items", "sealed_at", "order",
+            "kind", "facets", "protocol", "protocol_label")  # fmt: skip
+    out = {k: _plain(v) for k, v in zip(keys, row[:11], strict=True)}
+    out["setup"] = dict(zip(("model", "api_provider", "inference_provider", "precision",
+                             "backend", "weights_revision", "reasoning", "sampling"),
+                            row[11:19], strict=True))  # fmt: skip
+    out["seed_base"] = row[19]
+    return out
+
+
+def every_item(conn: psycopg.Connection, lot_id: int):
+    """Every item of a lot in order, whole: what was asked and the answer that counts for
+    it, or None. With each, any log probabilities and token ids kept in the database
+    (`inline`), and whether they are in capture files instead (`in_files`). Read a few at
+    a time from the server, so the size of a lot does not matter."""
+    with conn.cursor(name=f"every_item_{lot_id}") as rows:
+        rows.execute(
+            "SELECT li.item_key, li.sample_index, li.condition, q.body, r.id, r.status, "
+            "r.response_text, r.reasoning_text, r.finish_reason, r.extra->'flags', "
+            "r.prompt_tokens, r.completion_tokens, cost_now(r), r.served_model, r.started_at, "
+            "r.logprobs, r.token_ids, r.extra->'prompt_token_ids', r.extra->'captured', q.seed "
+            "FROM lot_item li LEFT JOIN request q ON q.id = li.request_id "
+            "LEFT JOIN response r ON r.id = COALESCE(li.source_response_id, (SELECT max(x.id) "
+            "FROM response x WHERE x.request_id = li.request_id AND x.status = 'ok')) "
+            "WHERE li.lot_id = %s ORDER BY li.id", (lot_id,))  # fmt: skip
+        for (key, sample, condition, body, rid, status, text, reasoning, finish, flags,
+             ptok, ctok, cost, served, started, logprobs, token_ids, prompt_ids,
+             pointer, seed) in rows:  # fmt: skip
+            response = None if rid is None else {
+                "response_id": rid, "status": status, "text": text, "reasoning": reasoning,
+                "finish_reason": finish, "flags": flags, "prompt_tokens": ptok,
+                "completion_tokens": ctok, "cost_usd": _plain(cost), "served_model": served,
+                "started_at": _plain(started)}  # fmt: skip
+            some = rid is not None and any(x is not None for x in (logprobs, token_ids, prompt_ids))
+            yield {
+                "item_key": key, "sample_index": sample, "seed": seed, "condition": condition,
+                "messages": (body or {}).get("messages"),
+                **({"prompt": body["prompt"]} if "prompt" in (body or {}) else {}),
+                "response": response,
+            }, {
+                "inline": {"logprobs": logprobs, "token_ids": token_ids,
+                           "prompt_token_ids": prompt_ids} if some else None,
+                "in_files": rid is not None and bool(pointer),
+            }  # fmt: skip
