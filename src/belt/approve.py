@@ -50,6 +50,7 @@ LONGEST_LOCK = timedelta(hours=1)
 SAMPLE_CHARS = 1500  # of each message shown from a lot's first request
 SAMPLE_LOTS = 12
 MAX_FORM_BYTES = 10_000
+LOOK_AGAIN_S = 15
 GO = "background:#0a5d1e;border-color:#0a5d1e"
 _COST = {"n": 2**15, "r": 8, "p": 1, "maxmem": 2**26}
 
@@ -312,7 +313,10 @@ def show(request: Request) -> HTMLResponse:
     if os.environ.get("BELT_PANEL") == "on":
         html += ("<p><a class='btn quiet' href='/panel'>What is running, and how to stop it</a>"
                  "<br><small>Stopping never needs the passphrase.</small></p>")  # fmt: skip
-    return _page("belt: approvals", html)
+    # Nothing waiting: look again by itself. Something waiting: never, or it would wipe a
+    # half-typed passphrase and move the buttons under the person's hand.
+    return _page(f"({len(asks)}) belt: approvals" if asks else "belt: approvals", html,
+                 again_s=None if asks else LOOK_AGAIN_S)  # fmt: skip
 
 
 @router.post("/approve", response_class=HTMLResponse)

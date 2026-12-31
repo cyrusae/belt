@@ -60,7 +60,8 @@ The commands are the same in PowerShell, on a Mac and on Linux, except where two
    you type the passphrase; that is normal. At the end it lists what is in order. Every
    line should say `ok`.
 
-6. **Open <http://localhost:8642>** and keep the tab. "Nothing is waiting" is right.
+6. **Open <http://localhost:8642>** and keep the tab. "Nothing is waiting" is right. The
+   page looks for new requests by itself, and the tab's name then shows how many there are.
 
 7. **Start your agent in the study folder:** open a terminal there and type `claude`. It
    asks whether you trust the folder and whether to use the `belt` tools. Say yes to both.

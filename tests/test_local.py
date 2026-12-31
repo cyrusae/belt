@@ -183,6 +183,15 @@ def test_the_card_shows_what_will_be_sent_and_treats_it_as_text(here, conn):  # 
         "<button type=submit disabled style='display:none'>")
 
 
+def test_the_page_looks_again_by_itself_only_while_nothing_waits(here, conn):  # noqa: F811
+    assert "http-equiv=refresh" in here.get("/approve").text
+    plan_id, _ = a_plan(here, conn)
+    waiting = here.get("/approve").text
+    assert "http-equiv=refresh" not in waiting and "<title>(1) belt" in waiting
+    press(here, f"Plan {plan_id}:", "approve")
+    assert "http-equiv=refresh" in here.get("/approve").text
+
+
 def test_a_registration_shows_what_changed_since_the_last_one(here, conn):  # noqa: F811
     def ask(slug, spec):
         made = here.post("/protocols", headers=here.agent,
