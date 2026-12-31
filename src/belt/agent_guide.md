@@ -62,7 +62,9 @@ reached), tell them and wait. `may_start(lot_id)` says why a lot cannot send rig
 
 - To draw the same thing 36 times, give 36 items with the same `item_key` and content and
   `sample_index` 0 to 35. Each is its own request; nothing is reused between them.
-- `condition` (optional text) labels an item's experimental arm for later analysis.
+- `condition` (a short label) names an item's experimental arm for later analysis. It does
+  not tell two items apart: put the arm in the `item_key` as well (`museum--plain`,
+  `museum--self`), since a key and `sample_index` may appear once in a lot.
 - Roles are `system`, `user`, `assistant`. Content is text only.
 - For a base model on the researcher's own server, give `"prompt": "<text>"` in place of
   `messages`. It is sent exactly as written, with no chat template, and the answer is the

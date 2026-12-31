@@ -247,7 +247,9 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
                                      "one or the other: belt draws the seeds, or you do.")  # fmt: skip
                 seed = seed_for(seed_base, key, sample)
             if (key, sample) in seen:
-                raise NotAllowed(f"{where} repeats item_key {key!r} with sample_index {sample}.")
+                raise NotAllowed(f"{where} repeats item_key {key!r} with sample_index {sample}. To "
+                                 "ask the same thing again, use the next sample_index; for "
+                                 "another condition, put the condition in the item_key.")  # fmt: skip
             seen.add((key, sample))
             condition = item.get("condition")
             if condition is not None and (not isinstance(condition, str) or not condition.strip()
