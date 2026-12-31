@@ -313,3 +313,23 @@ def test_a_budget_under_a_cent_reads_as_a_cent_or_under(conn, lots):  # noqa: F8
     money = [f for row in bot.asks[-1]["sections"][1]["rows"] for f in row["facts"]
              if f["role"] == "money"]  # fmt: skip
     assert all(f["value"] == "$0.25" and "note" not in f for f in money)
+
+
+def test_what_lapsed_or_was_denied_can_be_asked_for_again(conn, lots):  # noqa: F811
+    """It once led in a circle: the same content gave back the plan that was over."""
+    bot = FakeBot()
+    first = plan(conn, lots)
+    asked(conn, bot, first)
+    assert plan(conn, lots) == first  # still waiting: the same plan
+    approvals.expire_due(conn, bot, NOW + timedelta(days=2))
+    second = plan(conn, lots)
+    assert second != first
+    request_id, digest = asked(conn, bot, second)
+    approvals.handle_tap(conn, tap(request_id, digest, "deny"), now=NOW)
+    third = plan(conn, lots)
+    request_id, digest = asked(conn, bot, third)
+    assert "denied earlier" in str(bot.asks[-1]["sections"])  # and the person is told so
+    approvals.handle_tap(conn, tap(request_id, digest), now=NOW)
+    assert plan(conn, lots) == third and approvals.may_start(conn, lots[0])[0]
+    assert [r[0] for r in conn.execute("SELECT status FROM plan ORDER BY id")] == [
+        "expired", "denied", "approved"]  # fmt: skip
