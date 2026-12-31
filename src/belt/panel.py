@@ -379,8 +379,9 @@ def confirm(request: Request, do: str, plan: str | None = None,
     """The second step. Looking at this changes nothing."""
     _guard(request)
     target = _target(do, plan, lot)
-    what = {"pause-all": "End every standing grant and pause every approved plan. Each resumes only by the Resume button "
-                         "on its card" + ("." if _on_page() else " in Discord."),
+    what = {"pause-all": "End every standing grant and pause every approved plan. Each plan "
+                         "resumes only by the Resume button on its card"
+                         + ("." if _on_page() else " in Discord."),
             "cancel": f"Cancel plan {plan} for good. Sending its lots again needs a new plan "
                       "and a new approval.",
             "halt": f"Halt this one lot under plan {plan}. The plan's other lots carry on. "
