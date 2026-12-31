@@ -167,3 +167,13 @@ def test_two_precisions_at_one_provider_with_none_declared_is_a_warning(conn, wo
     plan_id, _ = precise(conn)
     warned = check(conn, plan_id, {MODEL: two})
     assert not warned["blocking"] and "more than one precision (fp4, fp8)" in warned["warnings"][0]
+
+
+def test_the_agents_reason_is_on_the_card_whatever_the_listing_says(conn, world):  # noqa: F811
+    """It was once lost whenever the card also spoke of precision, stated or not."""
+    for pin in ("deepinfra", "other"):
+        plan_id, _ = precise(conn, pin=pin)
+        report = check(conn, plan_id, {MODEL: DEEP})
+        approvals.request_approval(conn, world, plan_id, route_check=lambda c, p, r=report: r)
+        assert "Precision" in flat(world.asks[-1]["sections"][0])
+        assert {"provenance": "fresh", "text": "x"} in world.asks[-1]["why"]

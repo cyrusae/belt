@@ -503,13 +503,13 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         rates = sorted({f"${e['hourly_usd']:.2f}/hour on {e['name']}" for e in
                         (x.get("endpoint") for x in own) if e and e["hourly_usd"] is not None})  # fmt: skip
         waiting = sum(1 for x in own if not x.get("endpoint"))
-        note = "; ".join(rates) or "no hourly rate on record"
+        rate = "; ".join(rates) or "no hourly rate on record"
         if waiting:
-            note += f"; {waiting} with no server registered yet"
+            rate += f"; {waiting} with no server registered yet"
         head.append(_fact(
             f"{len(own)} lot(s), {sum(x['request_limit'] for x in own):,} requests, "
             f"{sum(x['token_limit'] for x in own):,} output tokens"[:80],
-            "Own hardware", note=f"limits, not dollars. Advisory: {note}"[:120]))  # fmt: skip
+            "Own hardware", note=f"limits, not dollars. Advisory: {rate}"[:120]))  # fmt: skip
     kept = [x for x in lots if x.get("capture_store")]
     if kept:
         from belt import captures
@@ -574,11 +574,11 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         silent = [r for r in routes.get("seen", {}).values()
                   if r["some_not_stated"] or not r["precision"]]  # fmt: skip
         if stated or silent:
-            note = None
+            some = None
             if stated and silent:
-                note = f"not stated for {len(silent)} of {len(routes['seen'])} lots"
+                some = f"not stated for {len(silent)} of {len(routes['seen'])} lots"
             head.append(_fact(", ".join(stated) or "not stated by the listing", "Precision",
-                              note=note))  # fmt: skip
+                              note=some))  # fmt: skip
     answered = sum(e.get("already_answered", 0) for e in estimates)
     if answered:
         head.append(_fact(f"{answered:,} requests", "Already answered", note="not sent again"))
