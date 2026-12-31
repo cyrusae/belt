@@ -2,7 +2,8 @@
 
 How to set up a folder for one study so that an agent started there can use belt at once.
 The agent's own instructions come with the tools (the `guide` tool); this page is for the
-person setting the folder up.
+person setting the folder up. It is for a belt that runs somewhere shared, such as a cluster;
+belt on one computer does all of this in its `setup` command (docs/one-machine.md).
 
 ## Once per machine: a copy of belt that the tools run from
 

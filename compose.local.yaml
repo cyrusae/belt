@@ -18,6 +18,8 @@ services:
       # Everything belt has ever sent and received. `docker compose down` keeps it;
       # `down -v` deletes it.
       - data:/var/lib/postgresql
+      # Where a backup is written; see docs/one-machine.md.
+      - ${BELT_STUDY:?Set BELT_STUDY in .env to your study's folder}/backups:/backups
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U belt -d belt"]
       interval: 2s

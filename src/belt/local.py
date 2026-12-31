@@ -24,6 +24,7 @@ import argparse
 import contextlib
 import getpass
 import json
+import logging
 import os
 import sys
 from importlib.resources import files
@@ -158,9 +159,7 @@ def write_folder(folder: Path, project: str, token: str) -> list[str]:
     """Put what an agent needs into the study's folder. A file that is already there is
     never changed. Returns what was written."""
     wanted = {
-        ".mcp.json": json.dumps({"mcpServers": {"belt": {
-            "type": "http", "url": f"{URL}:{port()}/mcp",
-            "headers": {"Authorization": f"Bearer {token}"}}}}, indent=2) + "\n",
+        ".mcp.json": json.dumps({"mcpServers": {"belt": _server(token)}}, indent=2) + "\n",
         ".claude/settings.json": _template("settings.json"),
         ".gitignore": _template("gitignore"),
         "CLAUDE.md": _template("CLAUDE.md").replace("{project}", project),
@@ -179,6 +178,52 @@ def write_folder(folder: Path, project: str, token: str) -> list[str]:
     return written
 
 
+def _connection(folder: Path) -> dict | None:
+    """The belt entry in the study folder's .mcp.json, or None if there is none to read."""
+    try:
+        found = json.loads((folder / ".mcp.json").read_text(encoding="utf-8-sig"))
+        entry = found["mcpServers"]["belt"]
+        return entry if isinstance(entry["headers"]["Authorization"], str) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _known_token(conn, folder: Path) -> str | None:
+    """The token in the study folder, if this belt knows it. After the database is deleted
+    and made again, it does not."""
+    entry = _connection(folder)
+    token = entry["headers"]["Authorization"].removeprefix("Bearer ") if entry else ""
+    return token if token and clients.lookup(conn, token) else None
+
+
+def connected(conn, folder: Path) -> bool:
+    """Whether an agent started in the study folder would reach this belt."""
+    token = _known_token(conn, folder)
+    return token is not None and _connection(folder).get("url") == _server(token)["url"]
+
+
+def connect_folder(folder: Path, token: str) -> None:
+    """Point a folder that already has an .mcp.json at this belt. Other servers in the
+    file are kept."""
+    path = folder / ".mcp.json"
+    whole = json.loads(path.read_text(encoding="utf-8-sig"))
+    whole.setdefault("mcpServers", {})["belt"] = _server(token)
+    path.write_text(json.dumps(whole, indent=2) + "\n", encoding="utf-8")
+
+
+def _server(token: str) -> dict:
+    return {"type": "http", "url": f"{URL}:{port()}/mcp",
+            "headers": {"Authorization": f"Bearer {token}"}}  # fmt: skip
+
+
+def _make_token(conn, project: str) -> str:
+    client = f"{project}-agent"
+    clients.revoke(conn, client)
+    taken = conn.execute("SELECT count(*) FROM client WHERE name = %s OR name LIKE %s",
+                         (client, client + "-%")).fetchone()[0]  # fmt: skip
+    return clients.add(conn, f"{client}-{taken + 1}" if taken else client, True, project)
+
+
 def setup() -> None:
     _person()
     folder = study.directory()
@@ -192,17 +237,21 @@ def setup() -> None:
             print(f"The owner is {name}. (To change the passphrase: python -m belt.local passphrase)")
         else:
             _new_passphrase(conn, _ask("Your name, as it should appear on approvals"))
-        if (folder / ".mcp.json").exists():
-            print("The study folder already has an .mcp.json, so it was left as it is.")
+        if connected(conn, folder):
+            print("The study folder is already connected to this belt.")
+        elif token := _known_token(conn, folder):  # the port was changed
+            connect_folder(folder, token)
+            print("The study folder now has belt's new address.")
         else:
             project = _ask("\nA short name for this study (lower-case letters, digits, -)")
             submit.create_project(conn, project, _ask("Its title", project))
-            client = f"{project}-agent"
-            clients.revoke(conn, client)
-            taken = conn.execute("SELECT count(*) FROM client WHERE name = %s OR name LIKE %s",
-                                 (client, client + "-%")).fetchone()[0]  # fmt: skip
-            token = clients.add(conn, f"{client}-{taken + 1}" if taken else client, True, project)
-            print("Written to the study folder:", ", ".join(write_folder(folder, project, token)))
+            token = _make_token(conn, project)
+            before = (folder / ".mcp.json").exists()
+            written = write_folder(folder, project, token)
+            if before:  # someone's own file, or one from a belt that is gone
+                connect_folder(folder, token)
+                written.append(".mcp.json (belt's entry in it)")
+            print("Written to the study folder:", ", ".join(written))
         try:
             print(f"Read {prices.fetch_openrouter(conn):,} model prices from OpenRouter.")
         except prices.PriceListError as error:
@@ -243,9 +292,11 @@ def findings() -> list[tuple[bool, str]]:
     out.append((usable, "the study folder can be read and written" if usable
                 else "the study folder cannot be written"))  # fmt: skip
     if usable:
-        ready = (folder / ".mcp.json").exists()
-        out.append((ready, "the study folder has belt's tools" if ready
-                    else "the study folder has no .mcp.json: python -m belt.local setup"))  # fmt: skip
+        with db.connect() as conn:
+            ready = connected(conn, folder)
+        out.append((ready, "the study folder is connected to this belt" if ready
+                    else "the study folder is not connected to this belt: "
+                         "python -m belt.local setup"))  # fmt: skip
     return out
 
 
@@ -263,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check", help="what is in order and what is not")
     sub.add_parser("passphrase", help="replace the passphrase (also unlocks the page)")
     args = p.parse_args(argv)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)  # not a person's business here
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
         if args.cmd == "setup":
             setup()

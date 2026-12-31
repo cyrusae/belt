@@ -179,7 +179,8 @@ def test_the_card_shows_what_will_be_sent_and_treats_it_as_text(here, conn):  # 
     assert "plain 2, self 1" in html and "word for word" in html
     assert "Written by the agent" in html
     # Enter in the passphrase box presses the first button, which does nothing.
-    assert re.search(r"<button[^>]*>", html).group(0) == "<button type=submit disabled hidden>"
+    assert re.search(r"<button[^>]*>", html).group(0) == (
+        "<button type=submit disabled style='display:none'>")
 
 
 def test_a_registration_shows_what_changed_since_the_last_one(here, conn):  # noqa: F811
@@ -404,5 +405,27 @@ def test_check_says_what_is_wrong_and_never_a_key(here, conn, monkeypatch, capsy
     assert local.main(["check"]) == 1
     said = capsys.readouterr().out
     assert "OpenRouter, Anthropic" in said and "very-secret" not in said
-    assert "PROBLEM the study folder has no .mcp.json" in said
+    assert "PROBLEM the study folder is not connected" in said
     assert "ok      approvals: AJ holds the passphrase" in said
+
+
+def test_a_folder_from_a_belt_that_is_gone_is_connected_again(here, conn, monkeypatch):  # noqa: F811
+    assert not local.connected(conn, here.folder)
+    local.write_folder(here.folder, "trial", "belt_from_a_deleted_database")
+    path = here.folder / ".mcp.json"
+    whole = json.loads(path.read_text())
+    whole["mcpServers"]["theirs"] = {"command": "x"}
+    path.write_text("\ufeff" + json.dumps(whole), encoding="utf-8")
+    assert not local.connected(conn, here.folder)
+    local.connect_folder(here.folder, local._make_token(conn, "trial"))
+    assert local.connected(conn, here.folder)
+    assert json.loads(path.read_text())["mcpServers"]["theirs"] == {"command": "x"}
+    # Asking again gives a new token and ends the old one.
+    old = local._connection(here.folder)["headers"]
+    local.connect_folder(here.folder, local._make_token(conn, "trial"))
+    assert local.connected(conn, here.folder)
+    assert here.get("/approvals", headers=old).status_code == 401
+    monkeypatch.setenv("BELT_PORT", "9000")  # the same token at the old address does not reach it
+    assert not local.connected(conn, here.folder) and local._known_token(conn, here.folder)
+    path.write_text("not json")
+    assert not local.connected(conn, here.folder)

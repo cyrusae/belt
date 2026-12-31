@@ -50,6 +50,7 @@ LONGEST_LOCK = timedelta(hours=1)
 SAMPLE_CHARS = 1500  # of each message shown from a lot's first request
 SAMPLE_LOTS = 12
 MAX_FORM_BYTES = 10_000
+GO = "background:#0a5d1e;border-color:#0a5d1e"
 _COST = {"n": 2**15, "r": 8, "p": 1, "maxmem": 2**26}
 
 
@@ -271,13 +272,14 @@ def _card(conn, row) -> str:
                 + "".join(_section(s) for s in ask.get("sections", [])) + extra + until)  # fmt: skip
     if not buttons:
         return f"<div class=card>{title}<br>{body}</div>"
-    quiet = lambda b: "" if b.get("style") == "danger" else " class=quiet"
-    pressed = "".join(f"<button type=submit name=action value='{escape(b['action'])}'{quiet(b)}>"
+    look = {"danger": "", "success": f" style='{GO}'"}
+    pressed = "".join(f"<button type=submit name=action value='{escape(b['action'])}'"
+                      f"{look.get(b.get('style'), ' class=quiet')}>"
                       f"{escape(b['label'])}</button>" for b in buttons)  # fmt: skip
     # The disabled button comes first on purpose: it is what the Enter key presses, so
     # finishing the passphrase with Enter decides nothing.
     return (f"<div class=card>{title}<br>{body}<form method=post action='/approve'>"
-            "<button type=submit disabled hidden></button>"
+            "<button type=submit disabled style='display:none'></button>"
             f"<input type=hidden name=request_id value='{escape(request_id)}'>"
             f"<input type=hidden name=hash_prefix value='{digest[:approvals.HASH_PREFIX]}'>"
             "<label>Your passphrase<br><input type=password name=passphrase required "
