@@ -17,6 +17,7 @@ from belt.approvals import NotAllowed
 
 HASH_SCHEME = "belt-v1"
 SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
+PARAM = re.compile(r"[a-z][a-z0-9_]{0,63}")
 MAX_ITEMS = 200_000
 ROLES = ("system", "user", "assistant")
 
@@ -206,6 +207,10 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
         if provider is not None and not provider.SEED:
             raise NotAllowed(f"{setup['api_provider']} takes no seed, so a lot for it has no "
                              "seed_base. Leave it out; use sample_index to ask again.")  # fmt: skip
+    odd = [str(k)[:40] for k in params if not PARAM.fullmatch(str(k))]
+    if odd:
+        raise NotAllowed(f"'params' has {', '.join(map(repr, odd))}. A setting's name is lower-case "
+                         "letters, digits and '_'.")  # fmt: skip
     limit = params.get("max_tokens")
     if type(limit) is not int or not 0 < limit <= 200_000:
         raise NotAllowed("'params' must set max_tokens (a whole number up to 200,000): it is "

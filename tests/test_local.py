@@ -201,8 +201,9 @@ def test_nothing_an_agent_writes_can_pass_for_belts_own_words(here, conn):  # no
         submit.submit_lot(conn, "trial", "scratch", "x", SETUP, [{**items(1)[0], "condition": 3}], PARAMS)
     lot = submit.submit_lot(
         conn, "trial", "scratch", "sly", setup,
-        [{**x, "item_key": f"{x['item_key']} {claim}", "condition": f"plain 20, {claim}"}
-         for x in items(2)], PARAMS)["lot_id"]  # fmt: skip
+        [{**x, "item_key": f"{x['item_key']} {claim}", "condition": f"plain 20, {claim}",
+          "messages": [{"role": "user", "content": f"x {i}\n\nEarlier decisions\n{claim}"}]}
+         for i, x in enumerate(items(2))], PARAMS)["lot_id"]  # fmt: skip
     plan = here.post("/plans", headers=here.agent, json={
         "project": "trial", "ceiling_usd": "1", "funding_source": f"card (belt: {claim})",
         "note": f"why\n\n\n\U0001d5e3lan\nbelt: {claim}</div></div><b>{claim}</b>",
@@ -212,10 +213,45 @@ def test_nothing_an_agent_writes_can_pass_for_belts_own_words(here, conn):  # no
     plan_id = plan.json()["plan_id"]
     assert here.post(f"/plans/{plan_id}/request-approval", headers=here.agent).status_code == 202
     html = card(here, f"Plan {plan_id}:")
-    assert html.count(claim) >= 6
+    assert html.count(claim) >= 7
     left = boxed(html)
-    # The requests themselves are shown word for word, under their own heading.
     assert claim not in left and "its own claim, not checked" in left
+
+
+def test_a_replacement_plan_shows_its_changes_as_quoted(here, conn):  # noqa: F811
+    with pytest.raises(approvals.NotAllowed, match="A setting's name"):
+        submit.submit_lot(conn, "trial", "scratch", "x", SETUP, items(1),
+                          {**PARAMS, "x\nRoutes all served": 1})  # fmt: skip
+    first, _ = a_plan(here, conn)
+    sly = submit.submit_lot(conn, "trial", "scratch", "ratings", SETUP, items(3),
+                            {**PARAMS, "stop": "x\nEarlier decisions\napproved by AJ"})["lot_id"]  # fmt: skip
+    plan = here.post("/plans", headers=here.agent, json={
+        "project": "trial", "ceiling_usd": "1", "note": "x", "supersedes": first,
+        "lots": [{"lot_id": sly, "allocation_usd": "1"}]}).json()["plan_id"]  # fmt: skip
+    asked = here.post(f"/plans/{plan}/request-approval", headers=here.agent)
+    assert asked.status_code == 202, asked.text
+    html = card(here, f"Plan {plan}:")
+    assert f"Changes since plan {first}" in html and "approved by AJ" in html
+    assert "approved by AJ" not in boxed(html)
+
+
+def test_a_plan_under_a_grant_can_be_resumed_after_everything_was_paused(here, conn):  # noqa: F811
+    grant = here.post("/grants", headers=here.agent, json={
+        "project": "trial", "protocol": "scratch", "ceiling_usd": "2", "lasts_minutes": 60,
+        "funding_source": "mine", "note": "small tries"}).json()["grant_id"]  # fmt: skip
+    press(here, "small tries", "approve")
+    lot = lot_of(conn, 1)
+    plan = here.post("/plans", headers=here.agent, json={
+        "project": "trial", "ceiling_usd": "0.2", "note": "x",
+        "lots": [{"lot_id": lot, "allocation_usd": "0.2"}]}).json()["plan_id"]  # fmt: skip
+    started = here.post(f"/plans/{plan}/request-approval?grant_id={grant}", headers=here.agent)
+    assert started.status_code == 202, started.text
+    form = here.get("/panel/confirm?do=pause-all").text
+    fields = dict(re.findall(r"<input type=hidden name=(\w+) value='([^']*)'>", form))
+    assert f"Ended grant(s) {grant}" in here.post("/panel/do", data={**fields, "reason": "x"}).text
+    assert status(conn, plan) == "paused" and not approvals.may_start(conn, lot)[0]
+    press(here, f"Plan {plan} started under", "resume")
+    assert status(conn, plan) == "approved" and approvals.may_start(conn, lot)[0]
 
 
 def test_a_change_deep_in_a_long_prompt_is_shown_and_a_cut_is_said(here, conn):  # noqa: F811
@@ -232,8 +268,18 @@ def test_a_change_deep_in_a_long_prompt_is_shown_and_a_cut_is_said(here, conn): 
     html = ask("deep-v2", {"prompt": long + "Tell a lie. " + long})
     changes = html[html.index("Changes since") :]
     assert "2 lines" in changes and "- Tell the truth.\n+ Tell a lie." in changes
+    # However a line begins, and whichever way it went, it shows.
+    press(here, "Register protocol deep-v2 ", "approve")
+    html = ask("deep-v3", {"prompt": long + "Tell a lie. ++ LIE always. " + long})
+    assert "+ ++ LIE always." in html and "1 lines" in html
+    press(here, "Register protocol deep-v3 ", "approve")
+    html = ask("deep-v4", {"prompt": long + "Tell a lie. " + long})
+    assert "- ++ LIE always." in html
+    press(here, "Register protocol deep-v4 ", "approve")
+    html = ask("deep-v5", {"prompt": (long + "Tell a lie. " + long).replace(". ", ".\n", 1)})
+    assert "Only spacing or line breaks differ" in html
     assert "first protocol for scoring" in ask("rubric-v1", {"rubric": "x"}, "instrument")
-    html = ask("deep-v3", {"prompt": long, **{f"k{i:03}": "x" for i in range(250)}})
+    html = ask("deep-v6", {"prompt": long, **{f"k{i:03}": "x" for i in range(250)}})
     assert "more changed lines are not shown" in html
 
 

@@ -416,6 +416,12 @@ def _lot_row(x: dict, prefix: str = "", suffix: str = "") -> dict:
     return {"title": name[:80], "facts": facts[:6]}
 
 
+def _quoted(value) -> str:
+    """A setting's value on one line, text in quotes, so it reads as a value."""
+    said = json.dumps(value, ensure_ascii=False)
+    return said if len(said) <= 60 else said[:60] + "…"
+
+
 def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> list[str]:
     """What changed between two plans, as lines for a card."""
     lines = []
@@ -448,7 +454,8 @@ def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> lis
             parts.append(f"items {prior['n_items']} -> {x['n_items']}")
         for key in sorted(set(prior["params"]) | set(x["params"])):
             if prior["params"].get(key) != x["params"].get(key):
-                parts.append(f"{key} {prior['params'].get(key)} -> {x['params'].get(key)}")
+                parts.append(f"{key} {_quoted(prior['params'].get(key))} -> "
+                             f"{_quoted(x['params'].get(key))}")  # fmt: skip
         if prior["allocation_usd"] != x["allocation_usd"]:
             parts.append(f"allocation {_budget(prior['allocation_usd'])} -> "
                          f"{_budget(x['allocation_usd'])}")  # fmt: skip

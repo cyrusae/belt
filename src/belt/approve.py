@@ -153,10 +153,15 @@ def check(conn: psycopg.Connection, given: str, now: datetime | None = None) -> 
 # wrote as prose is in a box of its own that says so. Every single value is on a tint of
 # its own, so that "20 of 20 (approved earlier)" typed into a name is seen to be a name.
 STYLE = """<style>
+.v,.agent>div{unicode-bidi:isolate}
 .v{background:#8883;border-radius:.2rem;padding:0 .3rem;overflow-wrap:anywhere}
 .agent{border:2px dashed #9a4b00;border-radius:.4rem;padding:.5rem .7rem;margin:.7rem 0}
 .agent>div{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto}
 </style>"""
+
+
+# Sections belt puts together from names an agent chose or errors a server sent.
+QUOTES_OTHERS = ("Changes since plan", "What happened")
 
 
 def _v(value) -> str:
@@ -186,6 +191,8 @@ def _section(s: dict) -> str:
         body = "<br>".join(f"<b>{_v(r.get('title', ''))}</b> "
                            + "; ".join(_fact(f) for f in r.get("facts", []))
                            for r in s["rows"])  # fmt: skip
+    elif str(s.get("title", "")).startswith(QUOTES_OTHERS):
+        body = "<br>".join(_v(line) for line in str(s.get("text", "")).split("\n"))
     else:
         body = f"<span style='white-space:pre-wrap'>{escape(str(s.get('text', '')))}</span>"
     if s.get("place") == "thread":
@@ -212,9 +219,8 @@ def _first_requests(conn: psycopg.Connection, plan_id: int) -> str:
         ).fetchone()  # fmt: skip
         said = body.get("messages") or [{"role": "prompt", "content": body.get("prompt", "")}]
         text = "".join(
-            f"<p><span class=k>{escape(m['role'])}</span><br><span style='white-space:pre-wrap'>"
-            f"{escape(m['content'][:SAMPLE_CHARS])}"
-            f"{' […]' if len(m['content']) > SAMPLE_CHARS else ''}</span></p>"
+            f"<b>{escape(m['role'])}</b>\n{escape(m['content'][:SAMPLE_CHARS])}"
+            f"{' […]' if len(m['content']) > SAMPLE_CHARS else ''}\n\n"
             for m in said
         )
         counts = "".join(f"<tr><td>{n:,}</td><td>{_v(c) if c else 'no condition'}</td></tr>"
@@ -224,7 +230,9 @@ def _first_requests(conn: psycopg.Connection, plan_id: int) -> str:
         which = _v(key) + (f" {_v(condition)}" if condition else "")
         out.append(f"<details><summary>{escape(slug)}: the first request, word for word</summary>"
                    f"<p class=k>Items by condition</p><table style='width:auto'>{counts}</table>"
-                   f"<p><span class=k>Shown</span> {which}</p>{text}</details>")  # fmt: skip
+                   f"<p><span class=k>Shown</span> {which}</p><div class=agent><small class=warn>"
+                   f"From here to the end of the box is the request itself.</small><div>{text}"
+                   "</div></div></details>")  # fmt: skip
     if len(lots) > SAMPLE_LOTS:
         out.append(f"<p><small>{len(lots) - SAMPLE_LOTS} more lots are not shown here.</small></p>")
     return "".join(out)
@@ -245,13 +253,14 @@ def _since_last(conn: psycopg.Connection, protocol_id: int) -> str:
     if last is None:
         return f"<p><b>Changes</b><br>This is the first protocol for {kind} in this project.</p>"
     before, after = _in_lines(last[2]), _in_lines(spec)
-    changed = [d for d in difflib.unified_diff(before, after, lineterm="", n=1)
-               if not d.startswith(("---", "+++", "@@"))]  # fmt: skip
+    # The first two lines name the two sides; nothing after them does, however it looks.
+    changed = [f"{d[0]} {d[1:]}" for d in
+               list(difflib.unified_diff(before, after, lineterm="", n=0))[2:] if d[0] in "+-"]  # fmt: skip
     head = (f"<b>Changes since {escape(last[0])}</b>, the last one for {kind} "
             f"({last[1]}, registered {last[3]:%Y-%m-%d})")  # fmt: skip
     if not changed:
-        return f"<p>{head}<br>The text is the same.</p>"
-    changed = [f"{d[0]} {d[1:]}" for d in changed if d[0] in "+-"]
+        same = "The text is the same." if last[2] == spec else "Only spacing or line breaks differ."
+        return f"<p>{head}<br>{same}</p>"
     lines = "\n".join(escape(line) for line in changed[:CHANGES_SHOWN])
     more = (f"<p class=bad>{len(changed) - CHANGES_SHOWN:,} more changed lines are not shown here. "
             "Read the whole protocol above before you decide.</p>"
@@ -279,8 +288,7 @@ def _waiting(conn: psycopg.Connection) -> list[tuple]:
         "p.status, g.status, r.plan_id, r.protocol_id, p.pause_note FROM approval_request r "
         "LEFT JOIN plan p ON p.id = r.plan_id LEFT JOIN spend_grant g ON g.id = r.grant_id "
         "WHERE (r.status = 'pending' AND (r.expires_at IS NULL OR r.expires_at > now())) "
-        "OR (r.kind = 'plan' AND r.status = 'approved' AND r.trigger <> 'under_grant' "
-        "    AND p.status IN ('approved', 'paused')) "
+        "OR (r.kind = 'plan' AND r.status = 'approved' AND p.status IN ('approved', 'paused')) "
         "OR (r.kind = 'grant' AND r.status = 'approved' AND g.status = 'approved' "
         "    AND g.expires_at > now()) "
         "ORDER BY r.requested_at DESC"
