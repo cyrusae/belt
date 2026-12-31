@@ -1100,8 +1100,13 @@ def cancel_plan(conn: psycopg.Connection, bot: Bot | None, plan_id: int, reason:
 
 
 def pause_everything(conn: psycopg.Connection, bot: Bot | None, reason: str) -> list[int]:
-    """Pause every approved plan, as a Pause all tap on each would. For when Discord or
-    the approval bot is not there to tap. A paused plan resumes only by its Resume button."""
+    """Pause every approved plan, as a Pause all tap on each would, and end every live
+    grant, so that nothing new starts under one. For when Discord or the approval bot is
+    not there to tap. A paused plan resumes only by its Resume button; a grant that was
+    ended has to be asked for again."""
+    from belt import grants
+
+    grants.end_all(conn, reason)
     plans = [r[0] for r in conn.execute(
         "UPDATE plan SET status = 'paused', pause_note = NULL WHERE status = 'approved' "
         "RETURNING id")]  # fmt: skip

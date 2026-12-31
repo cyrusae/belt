@@ -195,3 +195,34 @@ def test_an_agent_uses_a_grant_over_http_and_another_token_cannot(conn, world): 
 
 def test_worst_is_small_enough_for_these_tests():
     assert WORST < 1  # the allocations above are stated by hand
+
+
+def test_pausing_everything_ends_grants_too(conn, world, monkeypatch, capsys):  # noqa: F811
+    """A grant left alive would let a new plan start right after everything was paused."""
+    from belt import stop
+
+    i = conn.info
+    monkeypatch.setenv(
+        "BELT_DSN", f"postgresql://{i.user}:{i.password}@{i.host}:{i.port}/{i.dbname}"
+    )
+    for name in ("BELT_BOT_URL", "BELT_APPROVALS"):
+        monkeypatch.delenv(name, raising=False)
+    grant_id = ask(conn, world)
+    answer(conn, world)
+    running = draft(conn, [lot_of(conn, 1)])
+    grants.start_under(conn, world, running, grant_id, "agent")
+    assert stop.main(["status"]) == 0
+    assert f"grant {grant_id} (trial): small plans may start" in capsys.readouterr().out
+
+    assert stop.main(["pause-all", "stop"]) == 0
+    assert f"Ended grant(s) {grant_id}." in capsys.readouterr().out
+    conn.rollback()
+    assert count(conn, "SELECT status FROM plan WHERE id = %s", running) == "paused"  # kept
+    late = draft(conn, [lot_of(conn, 1, order="late")])
+    with pytest.raises(approvals.NotAllowed, match="the grant is revoked"):
+        grants.start_under(conn, world, late, grant_id, "agent")
+    # Its card is told, and loses its Revoke button.
+    owed = count(conn, "SELECT card_owed FROM approval_request WHERE grant_id = %s "
+                       "AND kind = 'grant'", grant_id)  # fmt: skip
+    assert owed["status"] == "revoked" and owed["buttons"] == []
+    assert grants.live(conn) == []

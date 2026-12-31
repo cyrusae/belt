@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 
-from belt import approvals, bot, db
+from belt import approvals, bot, db, grants
 
 WHO = {"client": "the owner, from the command line"}
 
@@ -33,8 +33,12 @@ def status(conn) -> list[str]:
         "WHERE plan_id = p.id) FROM plan p JOIN project j ON j.id = p.project_id "
         "WHERE p.status IN ('approved', 'paused') ORDER BY p.id"
     ).fetchall()
-    if not plans:
+    standing = grants.live(conn)
+    if not plans and not standing:
         lines.append("No plan is approved or paused, so nothing can be sent.")
+    for grant_id, project, ceiling, ends in standing:
+        lines.append(f"grant {grant_id} ({project}): small plans may start without asking, up to "
+                     f"${ceiling}, until {ends:%Y-%m-%d %H:%M} UTC")  # fmt: skip
     for plan_id, project, state, ceiling, lots in plans:
         left = approvals.outstanding(conn, plan_id)
         lines.append(
@@ -63,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("cancel", help="cancel one plan for good")
     c.add_argument("plan", type=int)
     c.add_argument("reason")
-    a = sub.add_parser("pause-all", help="pause every approved plan (Resume is a tap)")
+    a = sub.add_parser("pause-all", help="end every grant and pause every approved plan (Resume is a tap)")
     a.add_argument("reason")
     args = p.parse_args(argv)
     with db.connect() as conn:
@@ -83,7 +87,10 @@ def main(argv: list[str] | None = None) -> int:
                 f"${left['worst_case_still_to_come_usd']} more."
             )
         else:
+            standing = [g[0] for g in grants.live(conn)]
             plans = approvals.pause_everything(conn, _bot(), args.reason)
+            if standing:
+                print(f"Ended grant(s) {', '.join(map(str, standing))}.")
             if not plans:
                 print("No plan was approved, so there was nothing to pause.")
             else:
