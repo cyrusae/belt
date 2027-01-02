@@ -155,7 +155,13 @@ Call `list_endpoints` to see which servers of the researcher's own are registere
     - Sonnet 5.5 takes `{"type": "between_tools"}` in place of `disabled`.
     - Cannot be turned off: every Fable, Opus 5.5, Opus 5.6, Sonnet 5.6. Use
       `"effort": "low"` for the least.
-  So a comparison across Claude models cannot have thinking off everywhere; say in the
+- **Claude's thinking text is hidden unless asked for**, and then it is a summary, not the
+  thinking itself: `"reasoning": {"thinking": {"type": "adaptive", "display": "summarized"},
+  "effort": "high"}`. It comes back as `reasoning`. The thinking happens and is paid for the
+  same either way; `reasoning_tokens` counts it. Models from Opus 4.6 on take this. Other
+  makers also return summaries or nothing, so do not compare thinking text across makers as
+  if it were the same thing.
+- A comparison across Claude models cannot have thinking off everywhere; say in the
   protocol which had it. Thinking counts toward `max_tokens` and the cost: give a model
   that thinks a few thousand more than the answer needs.
 - A plan lot with `"mode": "batch"` is sent as a batch at half price. Most batches come

@@ -208,6 +208,9 @@ def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dic
     fresh, written, cached = (_count(usage.get(k)) for k in (
         "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))  # fmt: skip
     out["completion_tokens"] = _count(usage.get("output_tokens"))
+    details = usage.get("output_tokens_details")
+    if isinstance(details, dict):  # part of output_tokens, not on top of them
+        out["reasoning_tokens"] = _count(details.get("thinking_tokens"))
     if isinstance(usage.get("service_tier"), str):
         out["service_tier"] = usage["service_tier"][:60]
     if not usage:

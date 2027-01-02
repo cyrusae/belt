@@ -265,7 +265,8 @@ def every_item(conn: psycopg.Connection, lot_id: int, limit: int | None = None,
         rows.execute(
             "SELECT li.item_key, li.sample_index, li.condition, q.body, r.id, r.status, "
             "r.response_text, r.reasoning_text, r.finish_reason, r.extra->'flags', "
-            "r.prompt_tokens, r.completion_tokens, cost_now(r), r.served_model, r.started_at, "
+            "r.prompt_tokens, r.completion_tokens, r.reasoning_tokens, cost_now(r), "
+            "r.served_model, r.started_at, "
             f"{large}, r.extra->'captured', q.seed "
             "FROM lot_item li LEFT JOIN request q ON q.id = li.request_id "
             "LEFT JOIN response r ON r.id = COALESCE(li.source_response_id, (SELECT max(x.id) "
@@ -273,12 +274,12 @@ def every_item(conn: psycopg.Connection, lot_id: int, limit: int | None = None,
             "WHERE li.lot_id = %s ORDER BY li.id LIMIT %s OFFSET %s",
             (lot_id, limit, max(offset, 0)))  # fmt: skip
         for (key, sample, condition, body, rid, status, text, reasoning, finish, flags,
-             ptok, ctok, cost, served, started, logprobs, token_ids, prompt_ids,
+             ptok, ctok, rtok, cost, served, started, logprobs, token_ids, prompt_ids,
              pointer, seed) in rows:  # fmt: skip
             response = None if rid is None else {
                 "response_id": rid, "status": status, "text": text, "reasoning": reasoning,
                 "finish_reason": finish, "flags": flags, "prompt_tokens": ptok,
-                "completion_tokens": ctok, "cost_usd": _plain(cost), "served_model": served,
+                "completion_tokens": ctok, "reasoning_tokens": rtok, "cost_usd": _plain(cost), "served_model": served,
                 "started_at": _plain(started)}  # fmt: skip
             some = rid is not None and any(x is not None for x in (logprobs, token_ids, prompt_ids))
             yield {

@@ -105,6 +105,17 @@ def test_an_answer_is_read_and_its_cost_worked_out_from_tokens():
     shown = message()
     shown["content"][0]["thinking"] = "Stone is concrete."
     assert anthropic.read(shown, STORED, PRICE)["reasoning_text"] == "Stone is concrete."
+    assert got["reasoning_tokens"] is None
+    shown["usage"]["output_tokens_details"] = {"thinking_tokens": 9}
+    assert anthropic.read(shown, STORED, PRICE)["reasoning_tokens"] == 9
+    assert anthropic.read(shown, STORED, PRICE)["cost_usd"] == got["cost_usd"]  # counted once
+    shown["usage"]["output_tokens_details"] = {"thinking_tokens": "many"}
+    assert anthropic.read(shown, STORED, PRICE)["reasoning_tokens"] is None
+    asks = {**STORED, "reasoning": {"thinking": {"type": "adaptive", "display": "summarized"},
+                                    "effort": "high"}}  # fmt: skip
+    sent = anthropic.build(asks, {"messages": ASK}, {"max_tokens": 50}, None)
+    assert sent["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert sent["output_config"] == {"effort": "high"}
     assert anthropic.read(message(), STORED, None)["cost_usd"] is None  # caller assumes the worst
 
 
