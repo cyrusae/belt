@@ -58,7 +58,7 @@ What exists:
     - **The tools over HTTP** at `/mcp`, so an agent client needs an address and its own token, and nothing installed.
     - **Commands for the owner:** `python -m belt.local setup`, `check` and `passphrase`. The first and last insist on a person at a terminal.
     - What it does not protect against, it says: an agent that can run Docker or read `.env` can go around belt, so the spending limit on the provider key is the last line.
-- **A folder shared with the study** (`src/belt/study.py`). With `BELT_STUDY_DIR` set, a lot's items can come from a JSON Lines file (`POST /lots/from-file`, the tool `submit_lot_file`) and a lot's items and answers go to one, or to a spreadsheet file (`POST /lots/{id}/export`, `export_lot`). Paths never leave the folder. A file and the same items typed out give the same lot.
+- **A folder shared with the study** (`src/belt/study.py`). With `BELT_STUDY_DIR` set, a lot's items can come from a JSON Lines file (`POST /lots/from-file`, the tool `submit_lot_file`) and a lot's items and answers go to one, or to a spreadsheet file (`POST /lots/{id}/export`, `export_lot`). Paths never leave the folder. A file and the same items typed out give the same lot. When belt runs elsewhere, such as in a cluster, it needs no such folder: the same two tools, started on the researcher's computer, read and write the folder they are started in and send the contents to belt.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
 - **An agent needs no other manual.** The tools carry a `guide` tool: one page with the words, the sequence, how to write a setup for each provider, samples and seeds, reading results, what refusals mean and what to ask the person for (`src/belt/agent_guide.md`). `list_endpoints` shows which servers of your own are registered, without their addresses. Setting up a folder for one study, with its own token, is in `docs/new-project-folder.md`.
@@ -102,7 +102,7 @@ The design lives in Notion under Homelab, "belt: design notes".
 | `GET /responses/{id}/captures` | One response's log probabilities and token ids, from the database or its capture file |
 | `POST /lots/{id}/ask-again` | Re-post a pause question that could not be posted |
 | `GET /projects/{slug}/orders`, `/spend` | Find lots; what was spent |
-| `GET /lots/{id}`, `/stats`, `/answers`, `/repeats` | Look at a lot |
+| `GET /lots/{id}`, `/stats`, `/items`, `/answers`, `/repeats` | Look at a lot. `/items` shows what it asks, word for word, sent or not |
 | `POST /approvals/taps` | For the approval bot only |
 
 A plan may set, per lot, how it is sent. What it leaves out gets the default, and the card shows all four and marks any that were changed.

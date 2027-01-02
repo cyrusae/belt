@@ -135,3 +135,52 @@ def test_the_guide_and_the_servers_are_there_to_read(conn, wired):  # noqa: F811
         ("olmo", "modal_vllm", "allenai/Olmo-3-1125-32B")]  # fmt: skip
     # Where it is and where its key is kept are not an agent's to know.
     assert "modal.run" not in json.dumps(listed) and "VLLM_API_KEY" not in json.dumps(listed)
+
+
+def test_tools_on_a_laptop_read_and_write_the_folder_they_start_in(
+        conn, wired, tmp_path, monkeypatch):  # noqa: F811  # fmt: skip
+    """belt runs elsewhere and sees none of these files; the tools do the reading and writing."""
+    monkeypatch.delenv("BELT_STUDY_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    lines = [{"item_key": f"poem-{i}", "condition": "plain", "sample_index": k,
+              "messages": [{"role": "user", "content": f"Wrïte\u2028a poem {i}. " + "x" * 6000}]}
+             for i in range(150) for k in range(2)]  # fmt: skip
+    (tmp_path / "lots").mkdir()
+    text = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in lines)
+    assert len(text) > 1_500_000  # more than an ordinary request to belt may carry
+    (tmp_path / "lots/p.jsonl").write_text(text, encoding="utf-8")
+    lot = call("submit_lot_file", project="trial", protocol="scratch", order="poems", setup=SETUP,
+               items_file="lots/p.jsonl", params=PARAMS, seed_base=5)  # fmt: skip
+    assert lot["n_items"] == 300 and len(lot["items_file_sha256"]) == 64
+
+    # Nothing is sent yet, and what would be is there to read.
+    page = call("lot_items", lot_id=lot["lot_id"], limit=2, offset=1)
+    assert page["total"] == 300 and page["about"]["setup"]["model"] == SETUP["model"]
+    assert [x["messages"] for x in page["items"]] == [x["messages"] for x in lines[1:3]]
+    assert page["items"][0]["response"] is None and page["items"][0]["seed"] is not None
+    assert next(iter(page)) == "read_this_first"
+
+    done = call("export_lot", lot_id=lot["lot_id"], file="results/p.jsonl")
+    assert (done["items"], done["answered"], done["file"]) == (300, 0, "results/p.jsonl")
+    rows = [json.loads(x) for x in (tmp_path / "results/p.jsonl").read_text("utf-8").split("\n") if x]
+    assert [(r["item_key"], r["sample_index"], r["messages"]) for r in rows] == [
+        (x["item_key"], x["sample_index"], x["messages"]) for x in lines]  # fmt: skip
+    for name, said in (("results/p.jsonl", "already there"), ("../p.jsonl", "outside"),
+                       ("/tmp/p.jsonl", "from the study folder")):  # fmt: skip
+        with pytest.raises(ToolError, match=said):
+            call("export_lot", lot_id=lot["lot_id"], file=name)
+    with pytest.raises(ToolError, match="There is no file"):
+        call("submit_lot_file", project="trial", protocol="scratch", order="x", setup=SETUP,
+             items_file="lots/none.jsonl", params=PARAMS)  # fmt: skip
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(ToolError, match="home folder"):
+        call("export_lot", lot_id=lot["lot_id"], file="results/q.jsonl")
+
+
+def test_only_a_lot_may_be_large(conn, wired):  # noqa: F811
+    from fastapi.testclient import TestClient
+
+    client, big = TestClient(app), b"x" * 1_500_000
+    assert client.post("/plans", content=big).status_code == 413
+    assert client.post("/lots", content=big).status_code != 413
+    assert client.post("/lots", content=b"x" * 20_000_001).status_code == 413

@@ -253,21 +253,25 @@ def about(conn: psycopg.Connection, lot_id: int, project_id: int | None = None) 
     return out
 
 
-def every_item(conn: psycopg.Connection, lot_id: int):
+def every_item(conn: psycopg.Connection, lot_id: int, limit: int | None = None,
+               offset: int = 0, captures: bool = True):  # fmt: skip
     """Every item of a lot in order, whole: what was asked and the answer that counts for
     it, or None. With each, any log probabilities and token ids kept in the database
-    (`inline`), and whether they are in capture files instead (`in_files`). Read a few at
-    a time from the server, so the size of a lot does not matter."""
+    (`inline`; left unread without `captures`), and whether they are in capture files
+    instead (`in_files`). Read a few at a time from the server, so the size of a lot does
+    not matter."""
+    large = "r.logprobs, r.token_ids, r.extra->'prompt_token_ids'" if captures else "NULL, NULL, NULL"
     with conn.cursor(name=f"every_item_{lot_id}") as rows:
         rows.execute(
             "SELECT li.item_key, li.sample_index, li.condition, q.body, r.id, r.status, "
             "r.response_text, r.reasoning_text, r.finish_reason, r.extra->'flags', "
             "r.prompt_tokens, r.completion_tokens, cost_now(r), r.served_model, r.started_at, "
-            "r.logprobs, r.token_ids, r.extra->'prompt_token_ids', r.extra->'captured', q.seed "
+            f"{large}, r.extra->'captured', q.seed "
             "FROM lot_item li LEFT JOIN request q ON q.id = li.request_id "
             "LEFT JOIN response r ON r.id = COALESCE(li.source_response_id, (SELECT max(x.id) "
             "FROM response x WHERE x.request_id = li.request_id AND x.status = 'ok')) "
-            "WHERE li.lot_id = %s ORDER BY li.id", (lot_id,))  # fmt: skip
+            "WHERE li.lot_id = %s ORDER BY li.id LIMIT %s OFFSET %s",
+            (lot_id, limit, max(offset, 0)))  # fmt: skip
         for (key, sample, condition, body, rid, status, text, reasoning, finish, flags,
              ptok, ctok, cost, served, started, logprobs, token_ids, prompt_ids,
              pointer, seed) in rows:  # fmt: skip
@@ -287,3 +291,13 @@ def every_item(conn: psycopg.Connection, lot_id: int):
                            "prompt_token_ids": prompt_ids} if some else None,
                 "in_files": rid is not None and bool(pointer),
             }  # fmt: skip
+
+
+def items(conn: psycopg.Connection, lot_id: int, limit: int = 20, offset: int = 0) -> dict:
+    """A page of a lot's items, whole: what is asked, word for word, and the answer if
+    there is one. Works before anything is sent, which is when a prompt is worth checking."""
+    found = about(conn, lot_id)
+    limit = min(max(limit, 1), PAGE_MAX)
+    page = [item for item, _ in every_item(conn, lot_id, limit, offset, captures=False)]
+    return {"lot_id": lot_id, "total": found["n_items"], "offset": max(offset, 0), "about": found,
+            "items": page}  # fmt: skip
