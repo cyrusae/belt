@@ -356,9 +356,10 @@ def handle_tap(conn: psycopg.Connection, tap: dict, row: tuple, now: datetime) -
                                        f"'{action}' does nothing here.", buttons)  # fmt: skip
     decided = "approved" if action == "resume" else "denied"
     conn.execute(
-        "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = 'discord', "
+        "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = %s, "
         "approver = %s, approver_name = %s WHERE id = %s",
-        (decided, now, tap["user_id"], tap.get("user_name"), tap["request_id"]),
+        (decided, now, tap.get("via", "discord"), tap["user_id"], tap.get("user_name"),
+         tap["request_id"]),
     )
     if trigger == "failures":
         new = "active" if action == "resume" else "halted"

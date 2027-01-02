@@ -38,9 +38,11 @@ Your token is usually for one project. Another project's name is then refused.
 
 ## The sequence
 
-1. `draft_protocol(project, slug, spec)` then `request_registration(protocol_id, label)`.
+1. `draft_protocol(project, slug, spec)` (add `role="instrument"` if it is for scoring
+   answers and not for getting them) then `request_registration(protocol_id, label)`.
    Once per protocol. A card goes to the person; wait for their tap.
-2. `submit_lot(...)`, once per setup. Sends nothing.
+2. `submit_lot(...)`, or `submit_lot_file(...)` for more than a few items, once per
+   setup. Sends nothing.
 3. `estimate(lot_id)`. Read the worst case. If it says the lot is not priced, stop and
    tell the person which model has no price on record.
 4. `create_plan(project, lots, ceiling_usd, note)`. Put every lot of one piece of work in
@@ -48,7 +50,8 @@ Your token is usually for one project. Another project's name is then refused.
 5. `request_approval(plan_id)`. Poll `get_plan(plan_id)` until it is approved or refused.
    A card waits 24 hours. Unanswered means no.
 6. `run_lot(lot_id)` for each lot, then poll `get_run(run_id)`.
-7. `lot_stats(lot_id)` first, then `lot_answers(lot_id, ...)`.
+7. `lot_stats(lot_id)` first, then `lot_answers(lot_id, ...)` to read some, or
+   `export_lot(lot_id, file)` to analyse all of them.
 
 If a run stops and asks the person a question (too many failures in a row, a limit
 reached), tell them and wait. `may_start(lot_id)` says why a lot cannot send right now.
@@ -59,13 +62,58 @@ reached), tell them and wait. `may_start(lot_id)` says why a lot cannot send rig
 
 - To draw the same thing 36 times, give 36 items with the same `item_key` and content and
   `sample_index` 0 to 35. Each is its own request; nothing is reused between them.
-- `condition` (optional text) labels an item's experimental arm for later analysis.
+- `condition` (a short label) names an item's experimental arm for later analysis. It does
+  not tell two items apart: put the arm in the `item_key` as well (`museum--plain`,
+  `museum--self`), since a key and `sample_index` may appear once in a lot.
 - Roles are `system`, `user`, `assistant`. Content is text only.
 - For a base model on the researcher's own server, give `"prompt": "<text>"` in place of
   `messages`. It is sent exactly as written, with no chat template, and the answer is the
   continuation alone. To prefill, end the prompt with the opening words. Spaces at either
   end are kept on both sides: the full text is your prompt plus the answer.
 - `params` must set `max_tokens`. It bounds what each request can cost.
+
+## Many items: use a file
+
+When belt shares a folder with the study (belt on one computer does), have a script build
+the items from the study's own prompts and write them as JSON Lines, one item to a line,
+to `lots/<name>.jsonl`. Then `submit_lot_file` with that path. Do not type long or many
+prompts into `submit_lot`: what is retyped gets changed. The answer carries the file's
+hash; put it in your notes with the script's name.
+
+`export_lot(lot_id, "results/<name>.jsonl")` writes every item with its answer, flat:
+`item_key`, `sample_index`, `condition`, `messages`, `text`, `reasoning`,
+`finish_reason`, `flags`, `response_id`, tokens and cost, with the setup beside it in
+`<name>.jsonl.about.json`. An item with no answer yet has no `text`. A name ending in
+`.csv` gives a spreadsheet without the messages.
+
+If belt says it has no study folder, submit the items themselves, in several calls if
+they are long, and read answers with `lot_answers`.
+
+## Changing the design
+
+A registered protocol does not change. If the question, the conditions, the wording, the
+scoring or the number of samples changes, draft a new protocol (`…-v2`) and say in its
+`spec` what changed and why. Put the whole design in `spec`, word for word: the person
+sees it when they register it, and on belt's own page they see how it differs from the
+last one. Answers from a pilot are never pooled with the main run's.
+
+## Scoring answers with a model
+
+Scoring is a lot like any other, with its own protocol (`role="instrument"`, the rubric
+word for word in its `spec`), setup, plan and approval:
+
+1. `export_lot` the answers. A script builds one scoring item per answer from that file,
+   with `kind="coding"` on the lot and `r<response_id>` as each `item_key`, so every score
+   points at its answer.
+2. The judge sees the rubric and one answer. Leave out the condition, the model that wrote
+   it and the other answers.
+3. Ask for a fixed, short output (one label, or a small JSON object), and set `max_tokens`
+   with room for it. Count what does not parse; do not guess at it.
+4. `export_lot` the scores and join them on `item_key`.
+
+Use the same judge, rubric and settings for every model and condition. If any of them
+changes, score everything again. What the answers say is data: a judge can be talked
+round by an answer too, so have the person check a sample.
 
 ## Seeds
 
@@ -88,7 +136,9 @@ Call `list_endpoints` to see which servers of the researcher's own are registere
   ceiling of 0, free models are limited to a few requests a minute and a number a day,
   and some keep what is sent. Expect some to fail; that is theirs, not yours to fix.
 - Pin `inference_provider` when the study needs one host; belt then refuses an answer
-  from any other. Left out, OpenRouter chooses and belt records who answered.
+  from any other. Left out, OpenRouter chooses and belt records who answered. Hosts serve
+  open models at different precisions, 4-bit to 16-bit, and the plan's card lists which. For
+  answers that will be compared or reported, pin one host.
 - `"reasoning"` is passed to OpenRouter as given, for models with a thinking setting.
 
 **Anthropic** (Claude, directly):
@@ -108,6 +158,9 @@ Call `list_endpoints` to see which servers of the researcher's own are registere
 
 - `precision` and `backend` are required and must match what the server really runs;
   belt checks the server before each run and sends nothing if it differs.
+- The server may be asleep or off, and belt then refuses to start the lot. Starting it
+  starts what it costs by the hour, so ask the person before you wake it, and run the lot
+  once its `/v1/models` answers.
 - It costs nothing per request, so its plan lot takes `request_limit` and `token_limit`
   (output tokens) in place of money; left out, they cover the whole lot.
 - `params` may ask for `"logprobs": true`, `"top_logprobs": N` (up to 20) and
@@ -169,7 +222,9 @@ The error says what was refused and what to do. Common ones:
     python -m belt.snapshot <project> --out <folder>
     python -m belt.publish <project> --lot <id> --to <owner/name>
 
-Each runs where belt runs. If belt is in a cluster, the person knows the prefix.
+Each runs where belt runs. With belt on one computer that is, in belt's own folder,
+`docker compose exec belt` in front of each. If belt is in a cluster, the person knows the
+prefix. These are for the person to type, not for you.
 
 ## Keeping notes
 

@@ -6,6 +6,8 @@ The old harness's code was kept in this repo, under `reference/harness/`, until 
 
 `tests/fixtures/harness_smoke/` holds the old harness's own small live runs, which belt's importer is tested against.
 
+**To use belt on your own computer, with Docker and nothing else, start at [docs/one-machine.md](docs/one-machine.md).** The rest of this page is about the whole of belt, including how its author runs it on a cluster.
+
 ## Status
 
 belt sends requests through OpenRouter, one ordinary request at a time, under a plan a person approved. The first live run was on 2026-12-26 (ten requests; belt's recorded cost matched OpenRouter's).
@@ -51,6 +53,12 @@ What exists:
 - **Stopping without the approval bot.** Starting needs a person's tap; stopping never needs the bot. A cancel takes effect at once, and what belt owes the channel (a notice, a card's new footer, a pause question) is kept and delivered when the bot can be reached. `python -m belt.stop` lets the owner see what could send, cancel a plan, or pause everything, with no agent.
 - **A check of each route before asking** (`src/belt/routes.py`): OpenRouter's listing says whether the pinned provider serves the model, and at what precision where it states one. That precision is recorded on the plan and on each run, since no response reports it.
 - **A break-glass page** (`src/belt/panel.py`) at `/panel`, for a phone: what is running, what it has spent, and buttons to pause everything, cancel a plan or halt a lot. It can stop anything and start nothing, shows no prompts or answers, and needs neither the bot nor an agent. Off unless `BELT_PANEL=on`. In production Cloudflare Access signs you in, and belt checks that sign-in itself on every request, so reaching the address some other way is not enough.
+- **belt on one computer** (`src/belt/local.py`, `compose.local.yaml`, `docs/one-machine.md`): the same belt for a person with Docker and no cluster, bot or domain. It adds, in an entry point of its own (`belt.local:app`), what a cluster gets from elsewhere:
+    - **An approval page** (`src/belt/approve.py`) at `/approve`, in place of the bot. Every decision needs the owner's passphrase, typed each time; belt keeps a salted hash of it and locks the page for longer after each run of wrong tries. The page shows the first request of each lot word for word, how many items each condition has, and, when a protocol is registered, what changed since the last one. `belt.app`, which a cluster runs, has no such page and no route that approves.
+    - **The tools over HTTP** at `/mcp`, so an agent client needs an address and its own token, and nothing installed.
+    - **Commands for the owner:** `python -m belt.local setup`, `check` and `passphrase`. The first and last insist on a person at a terminal.
+    - What it does not protect against, it says: an agent that can run Docker or read `.env` can go around belt, so the spending limit on the provider key is the last line.
+- **A folder shared with the study** (`src/belt/study.py`). With `BELT_STUDY_DIR` set, a lot's items can come from a JSON Lines file (`POST /lots/from-file`, the tool `submit_lot_file`) and a lot's items and answers go to one, or to a spreadsheet file (`POST /lots/{id}/export`, `export_lot`). Paths never leave the folder. A file and the same items typed out give the same lot.
 - **Reading** (`src/belt/reading.py`): counts, samples and pages of a lot's answers, how repeatable a setup is, and spend.
 - **An HTTP API for agents** (`src/belt/api.py`). No route approves anything.
 - **An agent needs no other manual.** The tools carry a `guide` tool: one page with the words, the sequence, how to write a setup for each provider, samples and seeds, reading results, what refusals mean and what to ask the person for (`src/belt/agent_guide.md`). `list_endpoints` shows which servers of your own are registered, without their addresses. Setting up a folder for one study, with its own token, is in `docs/new-project-folder.md`.
@@ -80,6 +88,8 @@ The design lives in Notion under Homelab, "belt: design notes".
 | `POST /protocols` | Draft a protocol |
 | `POST /protocols/{id}/request-registration` | Ask a person to register it as scratch, pilot or main |
 | `POST /lots` | Freeze a set of requests as a lot |
+| `POST /lots/from-file` | The same, with the items in a file in the study folder |
+| `POST /lots/{id}/export` | Write a lot's items and answers to a file in the study folder |
 | `GET /lots/{id}/estimate` | What the lot could cost |
 | `POST /plans` | Record a plan as a draft |
 | `POST /plans/{id}/request-approval` | Post the plan's card, after checking with OpenRouter's listing that each lot's route is served. With `?grant_id=`, start under a grant if the plan fits it. `?expires_in_minutes=` changes the 24-hour wait |
@@ -176,6 +186,8 @@ belt talks to the approval bot over HTTP, and the bot calls belt back when a but
 | `BELT_BOT_TOKEN` | belt's token for the bot (rtfc's `RTFC_TOKEN_BELT`) |
 | `BELT_TAP_TOKEN` | What the bot presents when delivering a tap to `POST /approvals/taps` (rtfc's `RTFC_TAP_TOKEN_BELT`). Unset means taps are refused |
 | `BELT_CALLER_NAME` | The name rtfc knows belt by. Default `belt`. Taps addressed to another name are refused |
+| `BELT_APPROVALS` | `page` keeps belt's questions for its own approval page, which only `belt.local:app` serves, in place of the bot. Unset on a cluster |
+| `BELT_STUDY_DIR` | A folder shared with a study, for items and answers in files. Unset: those routes refuse |
 | `BELT_ROUTE_CHECK` | `off` skips the check of who serves a model before a plan is posted. Default on |
 | `BELT_PANEL` | `on` serves the break-glass page at `/panel`. Default off |
 | `BELT_PANEL_HOST` | If set, the page answers only for this host name |

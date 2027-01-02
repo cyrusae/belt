@@ -20,6 +20,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from belt import api, approvals, captures, checkpoints, db, outbox, panel, runner, telemetry
+from belt.bot import from_env
 
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_000_000
@@ -169,7 +170,7 @@ async def _snapshot_loop() -> None:
 async def lifespan(_: FastAPI):
     # Without a bot there is nothing to ask and so nothing to expire.
     task = None
-    if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
+    if from_env() is not None:
         task = asyncio.create_task(_expiry_loop())
     batches = asyncio.create_task(_batch_loop())
     snapshots = asyncio.create_task(_snapshot_loop()) if os.environ.get(

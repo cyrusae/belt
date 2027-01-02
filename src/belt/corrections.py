@@ -174,9 +174,10 @@ def handle_tap(conn: psycopg.Connection, tap: dict, status: str, numbers: dict,
 
     def decide(new: str) -> None:
         conn.execute(
-            "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = 'discord', "
+            "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = %s, "
             "approver = %s, approver_name = %s WHERE id = %s",
-            (new, now, tap["user_id"], tap.get("user_name"), tap["request_id"]))  # fmt: skip
+            (new, now, tap.get("via", "discord"), tap["user_id"], tap.get("user_name"),
+             tap["request_id"]))  # fmt: skip
 
     if tap["action"] == "deny":
         decide("denied")

@@ -17,6 +17,7 @@ from belt.approvals import NotAllowed
 
 HASH_SCHEME = "belt-v1"
 SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
+PARAM = re.compile(r"[a-z][a-z0-9_]{0,63}")
 MAX_ITEMS = 200_000
 ROLES = ("system", "user", "assistant")
 
@@ -206,6 +207,10 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
         if provider is not None and not provider.SEED:
             raise NotAllowed(f"{setup['api_provider']} takes no seed, so a lot for it has no "
                              "seed_base. Leave it out; use sample_index to ask again.")  # fmt: skip
+    odd = [str(k)[:40] for k in params if not PARAM.fullmatch(str(k))]
+    if odd:
+        raise NotAllowed(f"'params' has {', '.join(map(repr, odd))}. A setting's name is lower-case "
+                         "letters, digits and '_'.")  # fmt: skip
     limit = params.get("max_tokens")
     if type(limit) is not int or not 0 < limit <= 200_000:
         raise NotAllowed("'params' must set max_tokens (a whole number up to 200,000): it is "
@@ -247,8 +252,15 @@ def submit_lot(conn: psycopg.Connection, project: str, protocol: str, order: str
                                      "one or the other: belt draws the seeds, or you do.")  # fmt: skip
                 seed = seed_for(seed_base, key, sample)
             if (key, sample) in seen:
-                raise NotAllowed(f"{where} repeats item_key {key!r} with sample_index {sample}.")
+                raise NotAllowed(f"{where} repeats item_key {key!r} with sample_index {sample}. To "
+                                 "ask the same thing again, use the next sample_index; for "
+                                 "another condition, put the condition in the item_key.")  # fmt: skip
             seen.add((key, sample))
+            condition = item.get("condition")
+            if condition is not None and (not isinstance(condition, str) or not condition.strip()
+                                          or len(condition) > 100 or not condition.isprintable()):  # fmt: skip
+                raise NotAllowed(f"{where}: 'condition' is a short label on one line, at most 100 "
+                                 "characters.")  # fmt: skip
             body = _body(item, where)
             if seed is not None and not provider.SEED:
                 raise NotAllowed(f"{where} sets a seed, and {setup['api_provider']} takes none. Leave it "

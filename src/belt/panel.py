@@ -49,8 +49,8 @@ import jwt
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
-from belt import approvals, checkpoints, db, outbox
-from belt.bot import Bot, HttpBot
+from belt import approvals, checkpoints, db, grants, outbox
+from belt.bot import Bot, from_env
 from belt.outside import OutsideError, fetch_json
 
 router = APIRouter(include_in_schema=False)
@@ -163,10 +163,12 @@ def _token_ok(token: str, action: str, target: str) -> bool:
     return fresh and hmac.compare_digest(token, _token(action, target, moment))
 
 
-def _page(title: str, body: str, status: int = 200) -> HTMLResponse:
-    html = (f"<!doctype html><html lang=en><meta charset=utf-8>"
-            f"<meta name=viewport content='width=device-width,initial-scale=1'>"
-            f"<title>{escape(title)}</title><style>{STYLE}</style>"
+def _page(title: str, body: str, status: int = 200, again_s: int | None = None) -> HTMLResponse:
+    """`again_s`: load the page again by itself after so many seconds."""
+    html = ("<!doctype html><html lang=en><meta charset=utf-8>"
+            "<meta name=viewport content='width=device-width,initial-scale=1'>"
+            + (f"<meta http-equiv=refresh content={again_s}>" if again_s else "")
+            + f"<title>{escape(title)}</title><style>{STYLE}</style>"
             f"<h1>{escape(title)}</h1>{body}")  # fmt: skip
     return HTMLResponse(html, status_code=status, headers=HEADERS)
 
@@ -176,13 +178,17 @@ def _money(value) -> str:
 
 
 def _bot() -> Bot | None:
-    if os.environ.get("BELT_BOT_URL") and os.environ.get("BELT_BOT_TOKEN"):
-        return HttpBot()
-    return None
+    return from_env()
+
+
+def _on_page() -> bool:
+    return os.environ.get("BELT_APPROVALS") == "page"
 
 
 def _bot_health() -> tuple[str, str]:
     """One quick look at the approval bot. It must not hold the page up."""
+    if _on_page():
+        return "ok", "approvals are asked for on this machine's own page"
     url = os.environ.get("BELT_BOT_URL")
     if not url:
         return "warn", "no approval bot is configured"
@@ -237,11 +243,19 @@ def _now(conn) -> str:
             + (f" <span class=warn>{owed} message(s) for the approvals channel are waiting to "
                "be delivered.</span>" if owed else "") + "</p>"]  # fmt: skip
     approved = [p for p in plans if p[2] == "approved"]
-    if approved:
+    standing = grants.live(conn)
+    if approved or standing:
+        what = [f"{len(approved)} approved plan{'s' if len(approved) > 1 else ''}"] if approved else []
+        what += [f"{len(standing)} standing grant{'s' if len(standing) > 1 else ''}"] if standing else []
         html.append(f"<a class='btn big' href='/panel/confirm?do=pause-all'>Pause everything "
-                    f"({len(approved)} approved plan{'s' if len(approved) > 1 else ''})</a>")  # fmt: skip
+                    f"({', '.join(what)})</a>")  # fmt: skip
     html.append("<h2>What could send right now</h2>")
-    if not plans:
+    for grant_id, project, ceiling, ends in standing:
+        html.append(f"<div class=card><b>Grant {grant_id}</b> <span class=k>in {escape(project)}: "
+                    f"small plans may start without asking, up to</span> "
+                    f"{escape(approvals._money(ceiling))} <span class=k>until</span> "
+                    f"{ends:%m-%d %H:%M} UTC</div>")  # fmt: skip
+    if not plans and not standing:
         html.append("<p class=ok>No plan is approved or paused, so nothing can be sent.</p>")
     for plan_id, project, status, ceiling, pause_note, spent, set_aside in plans:
         state = "approved" if status == "approved" else (
@@ -272,8 +286,9 @@ def _now(conn) -> str:
                         f"{doing}</small></td><td>{halt}</td></tr>")  # fmt: skip
         html.append(f"</table><a class=btn href='/panel/confirm?do=cancel&amp;plan={plan_id}'>"
                     f"Cancel plan {plan_id}</a></div>")  # fmt: skip
-    html.append("<p><small>Nothing here can start, resume or approve anything. That stays a "
-                "tap in Discord.</small></p>")  # fmt: skip
+    where = "on <a href='/approve'>the approvals page</a>" if _on_page() else "a tap in Discord"
+    html.append("<p><small>Nothing here can start, resume or approve anything. That stays "
+                f"{where}.</small></p>")  # fmt: skip
     return "".join(html)
 
 
@@ -312,7 +327,7 @@ def _recent(conn) -> str:
     ).fetchall()
     asks = conn.execute(
         "SELECT COALESCE(decided_at, requested_at), kind, trigger, status, plan_id, "
-        "CASE WHEN decided_via IN ('discord') THEN approver_name END FROM approval_request "
+        "CASE WHEN decided_via IN ('discord', 'page') THEN approver_name END FROM approval_request "
         "ORDER BY 1 DESC LIMIT 12"
     ).fetchall()
     rows = [(at, f"Run {run_id} of {slug}: {RUN_WORDS.get(state, state or 'unknown')}")
@@ -364,8 +379,9 @@ def confirm(request: Request, do: str, plan: str | None = None,
     """The second step. Looking at this changes nothing."""
     _guard(request)
     target = _target(do, plan, lot)
-    what = {"pause-all": "Pause every approved plan. Each resumes only by the Resume button "
-                         "on its card in Discord.",
+    what = {"pause-all": "End every standing grant and pause every approved plan. Each plan "
+                         "resumes only by the Resume button on its card"
+                         + ("." if _on_page() else " in Discord."),
             "cancel": f"Cancel plan {plan} for good. Sending its lots again needs a new plan "
                       "and a new approval.",
             "halt": f"Halt this one lot under plan {plan}. The plan's other lots carry on. "
@@ -404,9 +420,12 @@ async def do_it(request: Request) -> HTMLResponse:
     with db.connect() as conn:
         try:
             if do == "pause-all":
+                standing = [g[0] for g in grants.live(conn)]
                 plans = approvals.pause_everything(conn, _bot(), reason)
                 said = (f"Paused plan(s) {', '.join(map(str, plans))}." if plans
                         else "No plan was approved, so there was nothing to pause.")  # fmt: skip
+                if standing:
+                    said += f" Ended grant(s) {', '.join(map(str, standing))}."
                 left = None
             elif do == "cancel":
                 left = approvals.cancel_plan(conn, _bot(), int(plan), reason, {"client": WHO})

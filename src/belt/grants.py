@@ -257,9 +257,9 @@ def handle_tap(conn: psycopg.Connection, tap: dict, status: str, grant_id: int,
 
     def decide(request_status: str, new_grant: str) -> None:
         conn.execute(
-            "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = 'discord', "
+            "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = %s, "
             "approver = %s, approver_name = %s, amount_approved = %s WHERE id = %s",
-            (request_status, now, tap["user_id"], tap.get("user_name"),
+            (request_status, now, tap.get("via", "discord"), tap["user_id"], tap.get("user_name"),
              numbers.get("ceiling_usd") if request_status == "approved" else None,
              tap["request_id"]),
         )  # fmt: skip
@@ -296,6 +296,31 @@ def handle_tap(conn: psycopg.Connection, tap: dict, status: str, grant_id: int,
     return "not_allowed", _outcome(grant_status, "neutral",
                                    f"'{action}' does nothing on a grant that is {grant_status}.",
                                    [REVOKE] if grant_status == "approved" else [])  # fmt: skip
+
+
+def live(conn: psycopg.Connection) -> list[tuple]:
+    """Grants a plan could start under right now: id, project, ceiling and end."""
+    return conn.execute(
+        "SELECT g.id, j.slug, g.ceiling_usd, g.expires_at FROM spend_grant g JOIN project j "
+        "ON j.id = g.project_id WHERE g.status = 'approved' AND g.expires_at > now() "
+        "ORDER BY g.id"
+    ).fetchall()
+
+
+def end_all(conn: psycopg.Connection, reason: str) -> list[int]:
+    """End every live grant, by hand and without the approval bot. Part of pausing
+    everything: a grant left alive would let a new plan start a moment later. The plans
+    already under one are paused with the rest, not cancelled. No commit."""
+    ended = [r[0] for r in conn.execute(
+        "UPDATE spend_grant SET status = 'revoked' WHERE status = 'approved' "
+        "AND expires_at > now() RETURNING id")]  # fmt: skip
+    for (request_id,) in conn.execute(
+        "SELECT id FROM approval_request WHERE grant_id = ANY(%s) AND kind = 'grant' "
+        "AND status = 'approved'", (ended,)
+    ).fetchall():  # fmt: skip
+        outbox.owe_status(conn, request_id, "revoked", "bad",
+                          f"Ended when everything was paused: {reason}"[:300], [])  # fmt: skip
+    return ended
 
 
 def show(conn: psycopg.Connection, grant_id: int) -> dict:

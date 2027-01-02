@@ -81,8 +81,8 @@ def _spent(value) -> str:
 DELIVERY = {  # name: (default, least, most, how the card says it)
     "concurrency": (4, 1, 128, "{} at a time"),
     "pause_after": (5, 1, 1000, "pause after {} failures in a row"),
-    "retries": (2, 0, 5, "{} retries of a 'not now'"),
-    "timeout_s": (300, 1, 3600, "{} s per request"),
+    "retries": (2, 0, 5, "{} retries if busy"),
+    "timeout_s": (300, 1, 3600, "{} s each"),
 }
 DELIVERY_DEFAULTS = {name: spec[0] for name, spec in DELIVERY.items()}
 # A paid API is sent to a few requests at a time, out of caution with someone else's rate
@@ -253,9 +253,12 @@ def create_plan(
         ],
         ceiling_usd,
     )
+    # A plan that is over does not count: what was denied or lapsed may be asked for again,
+    # on a new card, which says what was decided before.
     existing = conn.execute(
-        "SELECT id FROM plan WHERE project_id = %s AND content_hash = %s", (project_id, digest)
-    ).fetchone()
+        "SELECT id FROM plan WHERE project_id = %s AND content_hash = %s "
+        "AND status IN ('draft', 'pending', 'approved', 'paused')", (project_id, digest)
+    ).fetchone()  # fmt: skip
     if existing:
         return existing[0]
     plan_id = conn.execute(
@@ -416,6 +419,12 @@ def _lot_row(x: dict, prefix: str = "", suffix: str = "") -> dict:
     return {"title": name[:80], "facts": facts[:6]}
 
 
+def _quoted(value) -> str:
+    """A setting's value on one line, text in quotes, so it reads as a value."""
+    said = json.dumps(value, ensure_ascii=False)
+    return said if len(said) <= 60 else said[:60] + "…"
+
+
 def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> list[str]:
     """What changed between two plans, as lines for a card."""
     lines = []
@@ -448,7 +457,8 @@ def plan_diff(old: list[dict], new: list[dict], old_ceiling, new_ceiling) -> lis
             parts.append(f"items {prior['n_items']} -> {x['n_items']}")
         for key in sorted(set(prior["params"]) | set(x["params"])):
             if prior["params"].get(key) != x["params"].get(key):
-                parts.append(f"{key} {prior['params'].get(key)} -> {x['params'].get(key)}")
+                parts.append(f"{key} {_quoted(prior['params'].get(key))} -> "
+                             f"{_quoted(x['params'].get(key))}")  # fmt: skip
         if prior["allocation_usd"] != x["allocation_usd"]:
             parts.append(f"allocation {_budget(prior['allocation_usd'])} -> "
                          f"{_budget(x['allocation_usd'])}")  # fmt: skip
@@ -503,13 +513,13 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         rates = sorted({f"${e['hourly_usd']:.2f}/hour on {e['name']}" for e in
                         (x.get("endpoint") for x in own) if e and e["hourly_usd"] is not None})  # fmt: skip
         waiting = sum(1 for x in own if not x.get("endpoint"))
-        note = "; ".join(rates) or "no hourly rate on record"
+        rate = "; ".join(rates) or "no hourly rate on record"
         if waiting:
-            note += f"; {waiting} with no server registered yet"
+            rate += f"; {waiting} with no server registered yet"
         head.append(_fact(
             f"{len(own)} lot(s), {sum(x['request_limit'] for x in own):,} requests, "
             f"{sum(x['token_limit'] for x in own):,} output tokens"[:80],
-            "Own hardware", note=f"limits, not dollars. Advisory: {note}"[:120]))  # fmt: skip
+            "Own hardware", note=f"limits, not dollars. Advisory: {rate}"[:120]))  # fmt: skip
     kept = [x for x in lots if x.get("capture_store")]
     if kept:
         from belt import captures
@@ -574,16 +584,16 @@ def build_plan_card(conn: psycopg.Connection, plan_id: int, request_id: str,
         silent = [r for r in routes.get("seen", {}).values()
                   if r["some_not_stated"] or not r["precision"]]  # fmt: skip
         if stated or silent:
-            note = None
+            some = None
             if stated and silent:
-                note = f"not stated for {len(silent)} of {len(routes['seen'])} lots"
+                some = f"not stated for {len(silent)} of {len(routes['seen'])} lots"
             head.append(_fact(", ".join(stated) or "not stated by the listing", "Precision",
-                              note=note))  # fmt: skip
+                              note=some))  # fmt: skip
     answered = sum(e.get("already_answered", 0) for e in estimates)
     if answered:
         head.append(_fact(f"{answered:,} requests", "Already answered", note="not sent again"))
     if funding:
-        head.append(_fact(funding, "Funding", "id"))
+        head.append(_fact(funding, "Funding", "id", "as the requester put it"))
     holds = sum(1 for x in lots if x["hold_after"])
     if holds:
         head.append(_fact(f"after {holds} lot(s) seal", "Stops for a look"))
@@ -724,8 +734,9 @@ def request_approval(
     project_id, status, supersedes_id, requester = row
     if status != "draft":
         raise NotAllowed(
-            f"Plan {plan_id} is {status}, not a draft. A plan is asked about once; to change "
-            "what is approved, create a new plan that supersedes it."
+            f"Plan {plan_id} is {status}, not a draft. A plan is asked about once. To ask for "
+            "the same again after it lapsed or was refused, or to change what is approved, "
+            "create a new plan (with supersedes if this one is still live)."
         )
     routes = route_check(conn, plan_id) if route_check else None
     if routes and routes["blocking"]:
@@ -949,7 +960,8 @@ def handle_tap(conn: psycopg.Connection, tap: dict, now: datetime | None = None)
                                            _standing(conn, kind, plan_id)))  # fmt: skip
         new = "approved" if action == "approve" else "denied"
         _decide(conn, request_id, new, tap["user_id"], tap.get("user_name"), now,
-                amount=numbers.get("ceiling_usd") if new == "approved" else None)  # fmt: skip
+                amount=numbers.get("ceiling_usd") if new == "approved" else None,
+                via=tap.get("via", "discord"))  # fmt: skip
         _set_target(conn, kind, plan_id, protocol_id, new, numbers)
         detail = None
         if new == "approved" and kind == "plan":
@@ -986,11 +998,12 @@ def _standing(conn, kind: str, plan_id: int | None) -> list[dict]:
     return {"approved": [PAUSE_ALL], "paused": [RESUME]}.get(status, [])
 
 
-def _decide(conn, request_id, status, user_id, user_name, now, amount=None) -> None:
+def _decide(conn, request_id, status, user_id, user_name, now, amount=None,
+            via="discord") -> None:  # fmt: skip
     conn.execute(
         "UPDATE approval_request SET status = %s, decided_at = %s, decided_via = %s, "
         "approver = %s, approver_name = %s, amount_approved = %s WHERE id = %s",
-        (status, now, "discord" if user_id else "expiry", user_id, user_name, amount, request_id),
+        (status, now, via if user_id else "expiry", user_id, user_name, amount, request_id),
     )
 
 
@@ -1098,8 +1111,13 @@ def cancel_plan(conn: psycopg.Connection, bot: Bot | None, plan_id: int, reason:
 
 
 def pause_everything(conn: psycopg.Connection, bot: Bot | None, reason: str) -> list[int]:
-    """Pause every approved plan, as a Pause all tap on each would. For when Discord or
-    the approval bot is not there to tap. A paused plan resumes only by its Resume button."""
+    """Pause every approved plan, as a Pause all tap on each would, and end every live
+    grant, so that nothing new starts under one. For when Discord or the approval bot is
+    not there to tap. A paused plan resumes only by its Resume button; a grant that was
+    ended has to be asked for again."""
+    from belt import grants
+
+    grants.end_all(conn, reason)
     plans = [r[0] for r in conn.execute(
         "UPDATE plan SET status = 'paused', pause_note = NULL WHERE status = 'approved' "
         "RETURNING id")]  # fmt: skip

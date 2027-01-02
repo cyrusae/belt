@@ -8,3 +8,4 @@ scripts
 tests
 skaffold.yaml
 **/__pycache__
+backups/

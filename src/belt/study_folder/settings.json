@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": ["mcp__belt"],
+    "deny": [
+      "Bash(docker *)",
+      "Bash(docker-compose *)",
+      "PowerShell(docker *)",
+      "PowerShell(docker-compose *)",
+      "Read(//**/.env)",
+      "mcp__claude-in-chrome",
+      "mcp__computer-use"
+    ]
+  }
+}

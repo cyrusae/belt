@@ -1,0 +1,74 @@
+# belt on one computer, for one researcher: no cluster, no bot, no domain.
+# The walk-through is docs/one-machine.md. Settings come from .env, which starts as a copy
+# of local.env.example.
+#
+#   docker compose up -d --build
+#   docker compose exec belt python -m belt.local setup
+name: belt-local
+
+services:
+  db:
+    image: postgres:19
+    # No port is published: only belt can reach this, so the password guards nothing.
+    environment:
+      POSTGRES_USER: belt
+      POSTGRES_PASSWORD: belt
+      POSTGRES_DB: belt
+    volumes:
+      # Everything belt has ever sent and received. `docker compose down` keeps it;
+      # `down -v` deletes it.
+      - data:/var/lib/postgresql
+      # Where a backup is written; see docs/one-machine.md. In belt's folder and not the
+      # study's: a backup holds everything, the owner's hashed passphrase included.
+      - ./backups:/backups
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U belt -d belt"]
+      interval: 2s
+      timeout: 2s
+      retries: 60
+    restart: unless-stopped
+
+  belt:
+    build: .
+    image: belt-local
+    depends_on:
+      db:
+        condition: service_healthy
+    # The schema first, then the service. belt.local adds the approval page and the tools.
+    command: ["sh", "-c", "python -m belt.db && exec uvicorn belt.local:app --host 0.0.0.0 --port 8000 --no-access-log"]
+    environment:
+      BELT_DSN: postgresql://belt:belt@db:5432/belt
+      BELT_APPROVALS: page
+      BELT_PANEL: "on"
+      BELT_PANEL_HOST: localhost
+      BELT_PORT: ${BELT_PORT:-8642}
+      BELT_STUDY_DIR: /study
+      BELT_CAPTURE_DIR: /captures
+      # A copy of each project that any SQLite tool opens, once a day when there is news.
+      BELT_SNAPSHOT_DIR: /study/snapshots
+      BELT_LOG_FORMAT: text
+      OTEL_SDK_DISABLED: "true"
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
+    ports:
+      # This computer only. Do not change 127.0.0.1: the page has no other protection
+      # than the passphrase.
+      - "127.0.0.1:${BELT_PORT:-8642}:8000"
+    extra_hosts:
+      # So a model server on this same computer can be registered as
+      # http://host.docker.internal:<port>.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ${BELT_STUDY:?Set BELT_STUDY in .env to your study's folder}:/study
+      - captures:/captures
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+volumes:
+  data:
+  captures:

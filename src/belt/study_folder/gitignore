@@ -1,0 +1,7 @@
+# The agent's token for belt
+.mcp.json
+# What was asked and answered. Check a dataset's terms, and what the answers say about
+# real people, before publishing any of it.
+lots/
+results/
+snapshots/
