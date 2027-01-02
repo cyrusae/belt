@@ -84,8 +84,7 @@ def pick_up_batches() -> int:
         captures.register_orphans(conn)  # and any capture files they left unrecorded
         if closed:
             log.info("closed %s run(s) that were interrupted", closed)
-        if not os.environ.get("OPENROUTER_API_KEY"):
-            return 0
+        # Whichever provider a batch is at; a lot whose key is not set is refused quietly.
         lots = runner.waiting_lots(conn)
     for lot_id in lots:
         api._runs.submit(_collect_quietly, lot_id)
