@@ -8,7 +8,8 @@ import pytest
 
 from belt import approvals, prices, runner, submit
 from belt.providers import anthropic
-from tests.hostile import Hostile
+from tests.hostile import AnthropicBatches, Hostile
+from tests.test_approvals import tap
 from tests.test_import_harness import conn, count  # noqa: F401
 from tests.test_runner import approve, world  # noqa: F401
 
@@ -104,6 +105,17 @@ def test_an_answer_is_read_and_its_cost_worked_out_from_tokens():
     shown = message()
     shown["content"][0]["thinking"] = "Stone is concrete."
     assert anthropic.read(shown, STORED, PRICE)["reasoning_text"] == "Stone is concrete."
+    assert got["reasoning_tokens"] is None
+    shown["usage"]["output_tokens_details"] = {"thinking_tokens": 9}
+    assert anthropic.read(shown, STORED, PRICE)["reasoning_tokens"] == 9
+    assert anthropic.read(shown, STORED, PRICE)["cost_usd"] == got["cost_usd"]  # counted once
+    shown["usage"]["output_tokens_details"] = {"thinking_tokens": "many"}
+    assert anthropic.read(shown, STORED, PRICE)["reasoning_tokens"] is None
+    asks = {**STORED, "reasoning": {"thinking": {"type": "adaptive", "display": "summarized"},
+                                    "effort": "high"}}  # fmt: skip
+    sent = anthropic.build(asks, {"messages": ASK}, {"max_tokens": 50}, None)
+    assert sent["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert sent["output_config"] == {"effort": "high"}
     assert anthropic.read(message(), STORED, None)["cost_usd"] is None  # caller assumes the worst
 
 
@@ -188,8 +200,8 @@ def test_a_lot_that_anthropic_cannot_take_is_refused_when_submitted(conn, priced
     assert conn.execute("SELECT backend FROM setup ORDER BY id").fetchall() == [
         ("anthropic-version 2026-10-21",), ("anthropic-version 2023-06-01",)]  # fmt: skip
     assert plain != warm
-    with pytest.raises(approvals.NotAllowed, match="as sync so far, not as batch"):
-        approvals.create_plan(conn, "trial", [{"lot_id": plain, "mode": "batch"}], 1)
+    with pytest.raises(approvals.NotAllowed, match="as sync or batch so far, not as flex"):
+        approvals.create_plan(conn, "trial", [{"lot_id": plain, "mode": "flex"}], 1)
 
 
 # ---- sending --------------------------------------------------------------------------------
@@ -241,3 +253,134 @@ def test_overloaded_is_tried_again_and_a_missing_price_or_key_stops_the_run(conn
     approve(conn, priced, [third])
     with pytest.raises(approvals.NotAllowed, match="ANTHROPIC_API_KEY is not set"):
         runner.run_lot(third, None, runner.Settings(url="http://127.0.0.1:9"))
+
+
+# ---- batches --------------------------------------------------------------------------------
+
+
+def batch(conn, bot, n=4, **delivery):  # noqa: F811
+    lot_id = lot(conn, n=n)
+    plan_id = approvals.create_plan(conn, "trial", [
+        {"lot_id": lot_id, "mode": "batch", "delivery": delivery}], 1)  # fmt: skip
+    request_id = approvals.request_approval(conn, bot, plan_id)
+    approvals.handle_tap(conn, tap(request_id, bot.asks[-1]["content_hash"]))
+    return lot_id
+
+
+def collect(server, lot_id, **kw):
+    return runner.run_lot(lot_id, None, runner.Settings(
+        url=server.url, key=KEY, backoff_s=0.01, batch_poll_s=0.01, batch_http_s=1.0, **kw))  # fmt: skip
+
+
+def test_a_batch_is_sent_whole_waited_for_and_costed_at_half_price(conn, priced):  # noqa: F811
+    lot_id = batch(conn, priced)
+    fake = AnthropicBatches(polls_before_done=2)
+    with fake.serve() as server:
+        done = collect(server, lot_id)
+        sent = json.loads(next(r[2] for r in server.requests if r[:2] == ("POST", "/batches")))
+        head = next(h for r, h in zip(server.requests, server.headers, strict=True)
+                    if r[:2] == ("POST", "/batches"))  # fmt: skip
+        paths = [r[1] for r in server.requests]
+    assert (done["state"], done["ok"], done["sealed"], done["requests_sent"]) == (
+        "finished", 4, True, 4)  # fmt: skip
+    # Each request is whole, under an id that names this run, on the setup's API version.
+    assert list(sent) == ["requests"] and len(sent["requests"]) == 4
+    first = sent["requests"][0]
+    assert re.fullmatch(r"b\d+-r\d+", first["custom_id"])
+    assert first["params"]["model"] == MODEL and first["params"]["max_tokens"] == 64
+    assert first["params"]["output_config"] == {"effort": "low"} and "stream" not in first["params"]
+    assert head["x-api-key"] == KEY.lower() and head["anthropic-version"] == "2026-10-21"
+    assert paths.count("/batches/msgbatch_1") == 3 and paths.count("/batches/msgbatch_1/results") == 1
+    rows = conn.execute("SELECT cost_usd, cost_source, service_tier, status FROM response").fetchall()
+    half = (30 * PRICE["prompt_usd"] + 12 * PRICE["completion_usd"]) / 2
+    assert {r[1:] for r in rows} == {
+        ("worked out from tokens at half the recorded price (batch)", "batch", "ok")}  # fmt: skip
+    assert all(Decimal(str(r[0])) == half for r in rows)
+    state, mode, ids, reserved = conn.execute(
+        "SELECT state, mode, provider_batch_ids, reserved_usd FROM run").fetchone()  # fmt: skip
+    assert (state, mode, ids, reserved) == ("finished", "batch", ["msgbatch_1"], 0)
+    assert KEY not in json.dumps(conn.execute("SELECT legacy FROM run").fetchall())
+
+
+def test_what_the_batch_did_not_carry_out_costs_nothing_and_stays_open(conn, priced):  # noqa: F811
+    lot_id = batch(conn, priced, n=5)
+    kinds = iter([
+        {"type": "errored", "error": {"type": "invalid_request_error", "message": "no"}},
+        {"type": "expired"}, {"type": "canceled"}, None, {"type": "something_new"}])  # fmt: skip
+    answers: dict = {}
+    fake = AnthropicBatches(result=lambda cid, params: answers.setdefault(cid, next(kinds)))
+    with fake.serve() as server:
+        done = collect(server, lot_id)
+    assert (done["state"], done["ok"], done["error"], done["sealed"]) == ("finished", 0, 5, False)
+    rows = conn.execute("SELECT cost_usd, cost_source, extra->'flags' FROM response").fetchall()
+    by_source = sorted((str(r[1]), float(r[0]) > 0, r[2]) for r in rows)
+    assert by_source == [
+        # no line for it, and a kind belt does not know: nobody said it was free
+        ("assumed worst case: no usage", True, []),
+        ("assumed worst case: no usage", True, ["no_batch_result"]),
+        # the three Anthropic says it does not bill
+        ("not billed: the batch ran out of time before this request was sent", False, ["batch_expired"]),
+        ("not billed: the batch reported an error", False, ["batch_errored"]),
+        ("not billed: the batch was cancelled before this request was sent", False, ["batch_canceled"]),
+    ]  # fmt: skip
+    assert count(conn, "SELECT reserved_usd FROM run") == 0
+    # Running the lot again sends what is still unanswered, as a new batch: as much of it
+    # as the lot's allocation still covers, after the two counted at their worst case.
+    with AnthropicBatches().serve() as server:
+        again = collect(server, lot_id)
+    assert (again["ok"], again["requests_sent"]) == (3, 3)
+
+
+def test_a_batch_is_collected_later_if_belt_stops_waiting(conn, priced):  # noqa: F811
+    # Stopped while waiting: the same batch is collected later, and nothing is sent twice.
+    lot_id = batch(conn, priced, n=3)
+    refusing = {"on": True}
+    fake = AnthropicBatches(spoil=lambda path, n: "error_401"
+                            if refusing["on"] and path.startswith("/batches/") else None)  # fmt: skip
+    with fake.serve() as server:
+        waiting = collect(server, lot_id)
+        assert waiting["state"] == "submitted" and "was refused" in waiting["note"]
+        refusing["on"] = False
+        done = collect(server, lot_id)
+        assert [r[1] for r in server.requests if r[0] == "POST"] == ["/batches"]
+    assert (done["state"], done["ok"]) == ("finished", 3)
+
+
+def test_a_batch_whose_submit_never_answered_is_found_by_its_own_ids(conn, priced):  # noqa: F811
+    # The batch is found in the list by the ids in its results. Someone else's batch,
+    # made in the same minutes, is left alone.
+    other = submit.submit_lot(conn, "trial", "scratch", "lost", SETUP, [
+        {"item_key": f"k{i}", "messages": [{"role": "user", "content": f"Again {i}"}]}
+        for i in range(3)], {"max_tokens": 64})["lot_id"]  # fmt: skip
+    plan_id = approvals.create_plan(conn, "trial", [{"lot_id": other, "mode": "batch"}], 1)
+    request_id = approvals.request_approval(conn, priced, plan_id)
+    approvals.handle_tap(conn, tap(request_id, priced.asks[-1]["content_hash"]))
+    fake = AnthropicBatches(spoil=lambda path, n: "closes_in_the_body"
+                            if path == "/batches" and n == 0 else None)  # fmt: skip
+    with fake.serve() as server:
+        fake.list_status = "in_progress"
+        waiting = collect(server, other)
+        assert waiting["state"] == "submitted" and "1 batch(es) still running could be it" in waiting["note"]
+        assert count(conn, "SELECT count(*) FROM in_flight") == 3
+        fake.list_status = None
+        fake.batches["msgbatch_theirs"] = [{**r, "custom_id": "b999-r1"} for r in fake.batches["msgbatch_1"][:1]]
+        fake.listing["msgbatch_theirs"] = {**fake.listing["msgbatch_1"], "n": 1}
+        done = collect(server, other)
+        assert [r[1] for r in server.requests if r[0] == "POST"] == ["/batches"]
+    assert (done["state"], done["ok"], done["error"]) == ("finished", 3, 0)
+    parts = count(conn, "SELECT legacy->'batches' FROM run ORDER BY id DESC LIMIT 1")
+    assert [(p["id"], p.get("found_by_looking")) for p in parts] == [("msgbatch_1", True)]
+    assert count(conn, "SELECT count(*) FROM in_flight") == 0
+
+
+def test_a_large_lot_goes_as_several_batches_inside_anthropics_limits(conn, priced, monkeypatch):  # noqa: F811
+    from belt import batch as batches
+
+    monkeypatch.setattr(batches, "ANTHROPIC_MOST", 2)
+    lot_id = batch(conn, priced, n=5)
+    fake = AnthropicBatches()
+    with fake.serve() as server:
+        done = collect(server, lot_id)
+    assert [len(b) for b in fake.batches.values()] == [2, 2, 1] and done["ok"] == 5
+    assert count(conn, "SELECT provider_batch_ids FROM run") == [
+        "msgbatch_1", "msgbatch_2", "msgbatch_3"]  # fmt: skip

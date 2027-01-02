@@ -24,6 +24,7 @@ from belt.bot import from_env
 
 log = logging.getLogger(__name__)
 MAX_BODY_BYTES = 1_000_000
+MAX_LOT_BYTES = 20_000_000  # a lot carries its prompts
 BATCH_CHECK_S = 300
 EXPIRY_CHECK_S = 60.0
 
@@ -83,8 +84,7 @@ def pick_up_batches() -> int:
         captures.register_orphans(conn)  # and any capture files they left unrecorded
         if closed:
             log.info("closed %s run(s) that were interrupted", closed)
-        if not os.environ.get("OPENROUTER_API_KEY"):
-            return 0
+        # Whichever provider a batch is at; a lot whose key is not set is refused quietly.
         lots = runner.waiting_lots(conn)
     for lot_id in lots:
         api._runs.submit(_collect_quietly, lot_id)
@@ -194,7 +194,7 @@ app.include_router(panel.router)
 
 class BodyLimit:
     """Refuse a request body over MAX_BODY_BYTES before any route reads it. Plans and taps
-    are a few kilobytes; nothing belt accepts is large."""
+    are a few kilobytes. Only a lot, which carries its prompts, may be larger."""
 
     def __init__(self, inner):
         self.inner = inner
@@ -202,16 +202,17 @@ class BodyLimit:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.inner(scope, receive, send)
+        most = MAX_LOT_BYTES if scope["path"] == "/lots" else MAX_BODY_BYTES
         declared = dict(scope["headers"]).get(b"content-length", b"0")
         body, more = b"", True
-        too_big = declared.isdigit() and int(declared) > MAX_BODY_BYTES
+        too_big = declared.isdigit() and int(declared) > most
         while more and not too_big:
             message = await receive()
             if message["type"] != "http.request":
                 return None  # the client went away
             body += message.get("body", b"")
             more = message.get("more_body", False)
-            too_big = len(body) > MAX_BODY_BYTES
+            too_big = len(body) > most
         if too_big:
             await send({"type": "http.response.start", "status": 413,
                         "headers": [(b"content-type", b"application/json")]})  # fmt: skip

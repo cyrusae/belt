@@ -74,8 +74,8 @@ reached), tell them and wait. `may_start(lot_id)` says why a lot cannot send rig
 
 ## Many items: use a file
 
-When belt shares a folder with the study (belt on one computer does), have a script build
-the items from the study's own prompts and write them as JSON Lines, one item to a line,
+`submit_lot_file` and `export_lot` read and write files in the study's folder: the one you
+were started in. Have a script build the items from the study's own prompts and write them as JSON Lines, one item to a line,
 to `lots/<name>.jsonl`. Then `submit_lot_file` with that path. Do not type long or many
 prompts into `submit_lot`: what is retyped gets changed. The answer carries the file's
 hash; put it in your notes with the script's name.
@@ -86,8 +86,9 @@ hash; put it in your notes with the script's name.
 `<name>.jsonl.about.json`. An item with no answer yet has no `text`. A name ending in
 `.csv` gives a spreadsheet without the messages.
 
-If belt says it has no study folder, submit the items themselves, in several calls if
-they are long, and read answers with `lot_answers`.
+Before asking for approval, read a few items back with `lot_items(lot_id)`. It shows what
+belt will send, word for word, whether or not anything has been sent. This is where a
+template that was filled in wrong shows up.
 
 ## Changing the design
 
@@ -146,6 +147,26 @@ Call `list_endpoints` to see which servers of the researcher's own are registere
     {"api_provider": "anthropic", "model": "claude-opus-5-6", "reasoning": {"effort": "low"}}
 
 - No seed, no pin, text only. No prefill: the last message must be from the user.
+- **Thinking** goes in `reasoning`, as the Messages API takes it. To turn it off:
+  `"reasoning": {"thinking": {"type": "disabled"}}`. Which models allow that:
+    - Off unless asked for: Haiku 4.5, Opus 4.5 to 4.8, Sonnet 4.6. Leave `thinking` out.
+    - On unless turned off: Opus 5, Sonnet 5, Haiku 5.5, with `disabled` as above (not
+      together with effort `xhigh` or `max`).
+    - Sonnet 5.5 takes `{"type": "between_tools"}` in place of `disabled`.
+    - Cannot be turned off: every Fable, Opus 5.5, Opus 5.6, Sonnet 5.6. Use
+      `"effort": "low"` for the least.
+- **Claude's thinking text is hidden unless asked for**, and then it is a summary, not the
+  thinking itself: `"reasoning": {"thinking": {"type": "adaptive", "display": "summarized"},
+  "effort": "high"}`. It comes back as `reasoning`. The thinking happens and is paid for the
+  same either way; `reasoning_tokens` counts it. Models from Opus 4.6 on take this. Other
+  makers also return summaries or nothing, so do not compare thinking text across makers as
+  if it were the same thing.
+- A comparison across Claude models cannot have thinking off everywhere; say in the
+  protocol which had it. Thinking counts toward `max_tokens` and the cost: give a model
+  that thinks a few thousand more than the answer needs.
+- A plan lot with `"mode": "batch"` is sent as a batch at half price. Most batches come
+  back within an hour; one may take up to a day, and cannot be recalled once sent. Use it
+  when nothing is waiting on the answers. `get_run` shows `submitted` while it is out.
 - Current Claude models reject `temperature`, `top_p` and `top_k`. Leave `sampling` out.
 - A model with no price on record cannot be sent to. The estimate will say so.
 

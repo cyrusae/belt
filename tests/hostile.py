@@ -26,6 +26,7 @@ import struct
 import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 
 Scenario = Callable[[socket.socket, bytes], None]
 ANSWERS: dict[str, Scenario] = {}
@@ -618,6 +619,63 @@ class BatchProvider:
             return json.dumps({"id": batch_id, "status": "in_progress"}).encode()
         usage = {} if self.cost is None else {"usage": {"cost": self.cost}}
         return json.dumps({"id": batch_id, "status": self.final, **usage}).encode()
+
+
+class AnthropicBatches:
+    """A stand-in for Anthropic's Message Batches API. `result(custom_id, params)` gives
+    each request's result (the part under "result"), or None to leave its line out.
+    `spoil` maps a path and a request number to a scenario, as Hostile's `pick` does."""
+
+    def __init__(self, result=None, polls_before_done: int = 1, spoil=None):
+        self.result = result or (lambda cid, params: {"type": "succeeded", "message": {
+            "id": "msg_01", "type": "message", "role": "assistant", "model": params["model"],
+            "content": [{"type": "text", "text": "6"}], "stop_reason": "end_turn",
+            "usage": {"input_tokens": 30, "output_tokens": 12, "service_tier": "batch"}}})  # fmt: skip
+        self.polls_before_done, self.spoil = polls_before_done, spoil or (lambda path, n: None)
+        self.batches: dict[str, list[dict]] = {}
+        self.listing: dict[str, dict] = {}  # also batches put there by someone else
+        self.list_status: str | None = None
+        self.polls: dict[str, int] = {}
+        self.server: Hostile | None = None
+
+    def serve(self) -> Hostile:
+        self.server = Hostile(lambda path, n: self.spoil(path, n) or "ok", good=self._good)
+        return self.server
+
+    def _info(self, batch_id: str, status: str, n: int) -> dict:
+        done = status == "ended"
+        return {"id": batch_id, "type": "message_batch", "processing_status": status,
+                "request_counts": {"processing": 0 if done else n, "succeeded": n if done else 0,
+                                   "errored": 0, "canceled": 0, "expired": 0},
+                "created_at": self.listing[batch_id]["created_at"], "results_url": None}  # fmt: skip
+
+    def _good(self, path: str) -> bytes:
+        path, _, _query = path.partition("?")
+        method = self.server.requests[-1][0]
+        if path == "/batches" and method == "GET":
+            data = [{**self._info(i, meta.get("status") or self.list_status or "ended",
+                                  meta["n"]), **meta.get("says", {})}
+                    for i, meta in reversed(self.listing.items())]  # fmt: skip
+            return json.dumps({"data": data, "has_more": False,
+                               "first_id": data[0]["id"] if data else None,
+                               "last_id": data[-1]["id"] if data else None}).encode()  # fmt: skip
+        if path == "/batches":
+            sent = json.loads(self.server.requests[-1][2])
+            batch_id = f"msgbatch_{len(self.batches) + 1}"
+            self.batches[batch_id] = sent["requests"]
+            self.listing[batch_id] = {"n": len(sent["requests"]), "created_at": datetime.now(
+                UTC).isoformat().replace("+00:00", "Z")}  # fmt: skip
+            return json.dumps(self._info(batch_id, "in_progress", len(sent["requests"]))).encode()
+        batch_id = path.split("/")[2]
+        if path.endswith("/results"):
+            made = [(r["custom_id"], self.result(r["custom_id"], r["params"]))
+                    for r in reversed(self.batches[batch_id])]  # not in the order sent
+            return "".join(json.dumps({"custom_id": cid, "result": result}) + "\n"
+                           for cid, result in made if result is not None).encode()  # fmt: skip
+        self.polls[batch_id] = self.polls.get(batch_id, 0) + 1
+        ended = self.polls[batch_id] > self.polls_before_done
+        return json.dumps(self._info(batch_id, "ended" if ended else "in_progress",
+                                     len(self.batches[batch_id]))).encode()  # fmt: skip
 
 
 class Hostile:

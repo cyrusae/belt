@@ -33,8 +33,7 @@ def directory() -> Path | None:
     return Path(value) if value else None
 
 
-def _inside(name: str) -> Path:
-    root = directory()
+def _inside(name: str, root: Path | None) -> Path:
     if root is None:
         raise NotAllowed("belt has no study folder here (BELT_STUDY_DIR is not set), so it "
                          "reads and writes no files. Submit the items themselves.")  # fmt: skip
@@ -51,9 +50,9 @@ def _inside(name: str) -> Path:
     return path
 
 
-def read_items(name: str) -> tuple[list[dict], str]:
+def read_items(name: str, root: Path | None = None) -> tuple[list[dict], str]:
     """The items in a JSON Lines file, and the file's hash, for the study's own notes."""
-    path = _inside(name)
+    path = _inside(name, root or directory())
     if not path.is_file():
         raise NotAllowed(f"There is no file {name[:80]!r} in the study folder.")
     if path.stat().st_size > MAX_ITEMS_BYTES:
@@ -98,9 +97,17 @@ def _put(temporary: str, path: Path) -> None:
 
 
 def export(conn: psycopg.Connection, lot_id: int, name: str, overwrite: bool = False) -> dict:
-    """Write a lot's items and the answer that counts for each, whole or not at all.
-    `.jsonl` keeps everything, `.csv` is for a spreadsheet and leaves out the messages."""
-    path = _inside(name)
+    """Write a lot's items and the answer that counts for each to the study folder."""
+    _inside(name, directory())  # say so before looking for the lot
+    rows = (item for item, _ in reading.every_item(conn, lot_id, captures=False))
+    return write(name, reading.about(conn, lot_id), rows, overwrite)
+
+
+def write(name: str, about: dict, items, overwrite: bool = False, root: Path | None = None) -> dict:
+    """Write a lot's items to a file, whole or not at all. `.jsonl` keeps everything,
+    `.csv` is for a spreadsheet and leaves out the messages. `about` goes beside it."""
+    root = root or directory()
+    path, lot_id = _inside(name, root), about["lot_id"]
     kind = path.suffix.lower()
     if kind not in (".jsonl", ".csv"):
         raise NotAllowed("Name the file .jsonl (everything) or .csv (for a spreadsheet).")
@@ -109,7 +116,6 @@ def export(conn: psycopg.Connection, lot_id: int, name: str, overwrite: bool = F
         if os.path.lexists(file) and not overwrite:
             raise NotAllowed(f"{file.name[:80]!r} is already there. Give another name, or say "
                              "overwrite.")  # fmt: skip
-    about = reading.about(conn, lot_id)
     lead = {"lot_id": lot_id, "order": about["order"], "model": about["setup"]["model"]}
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = answered = 0
@@ -121,7 +127,8 @@ def export(conn: psycopg.Connection, lot_id: int, name: str, overwrite: bool = F
             sheet = csv.writer(out) if kind == ".csv" else None
             if sheet:
                 sheet.writerow(CSV_COLUMNS)
-            for item, _ in reading.every_item(conn, lot_id):
+            for item in items:
+                item = dict(item)
                 response = item.pop("response") or {}
                 row = {**lead, **item, **response}
                 rows += 1
@@ -131,7 +138,7 @@ def export(conn: psycopg.Connection, lot_id: int, name: str, overwrite: bool = F
                 else:
                     out.write(json.dumps(row, ensure_ascii=False) + "\n")
         _put(temporary, path)
-        about.update(items=rows, answered=answered)
+        about = {**about, "items": rows, "answered": answered}
         handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".belt-", suffix=".json")
         with open(handle, "w", encoding="utf-8") as out:
             out.write(json.dumps(about, indent=2, ensure_ascii=False) + "\n")
@@ -139,7 +146,7 @@ def export(conn: psycopg.Connection, lot_id: int, name: str, overwrite: bool = F
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
-    root = directory().resolve()
+    root = root.resolve()
     return {"lot_id": lot_id, "file": path.relative_to(root).as_posix(),
             "about": header.relative_to(root).as_posix(), "items": rows, "answered": answered,
             "unanswered": rows - answered}  # fmt: skip

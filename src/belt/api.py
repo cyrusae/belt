@@ -575,6 +575,13 @@ def lot_stats(lot_id: int, conn: Conn, client: Reader) -> dict:
     return _read(reading.stats, conn, lot_id)
 
 
+@router.get("/lots/{lot_id}/items")
+def lot_items(lot_id: int, conn: Conn, client: Reader, limit: int = 20, offset: int = 0) -> dict:
+    """What a lot asks, word for word, with each answer if there is one; sent or not."""
+    _scope(client, _lot_project(conn, lot_id))
+    return _read(reading.items, conn, lot_id, limit, offset)
+
+
 @router.get("/lots/{lot_id}/answers")
 def lot_answers(lot_id: int, conn: Conn, client: Reader, limit: int = 20, offset: int = 0,
                 sample: bool = False, contains: str | None = None, flag: str | None = None,

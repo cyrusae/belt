@@ -25,7 +25,8 @@ from decimal import Decimal
 NAME = "anthropic"
 URL = "https://api.anthropic.com/v1/messages"
 KEY_ENV = "ANTHROPIC_API_KEY"
-MODES = ("sync",)  # the Message Batches API is not built yet
+MODES = ("sync", "batch")
+BATCH_SHARE = Decimal("0.5")  # a batch is charged at half the listed price, every kind of token
 SEED = False  # the Messages API has no seed
 # Worth another try: rate limited, or overloaded. Neither was carried out.
 NOT_NOW = (429, 503, 529)
@@ -207,6 +208,9 @@ def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dic
     fresh, written, cached = (_count(usage.get(k)) for k in (
         "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))  # fmt: skip
     out["completion_tokens"] = _count(usage.get("output_tokens"))
+    details = usage.get("output_tokens_details")
+    if isinstance(details, dict):  # part of output_tokens, not on top of them
+        out["reasoning_tokens"] = _count(details.get("thinking_tokens"))
     if isinstance(usage.get("service_tier"), str):
         out["service_tier"] = usage["service_tier"][:60]
     if not usage:
@@ -221,10 +225,13 @@ def read(body: dict, setup: dict, price: dict | None, mode: str = "sync") -> dic
             flags.append("cache_tokens")
         if price:
             times = _rate(setup["route_model_id"], out["prompt_tokens"])
-            out["cost_usd"] = times * (
+            share = BATCH_SHARE if mode == "batch" else 1
+            out["cost_usd"] = share * times * (
                 (fresh + (cached or 0) + CACHE_WRITE_AT_MOST * (written or 0)) * price["prompt_usd"]
                 + out["completion_tokens"] * price["completion_usd"])  # fmt: skip
-            out["cost_source"] = "worked out from tokens at the recorded price"
+            out["cost_source"] = ("worked out from tokens at half the recorded price (batch)"
+                                  if mode == "batch"
+                                  else "worked out from tokens at the recorded price")  # fmt: skip
             if times > 1:
                 flags.append("long_prompt_price")
 
