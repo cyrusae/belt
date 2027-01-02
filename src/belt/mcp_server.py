@@ -311,7 +311,8 @@ async def create_plan(project: str, lots: list[dict], ceiling_usd: str,
     "depends_on": [lot ids that must seal first], "hold_after": false,
     "store_captures": "database" or "files" and "storage_limit_bytes" (only for a lot that
     asks for logprobs or token ids; belt says when the limit must be given),
-    "mode": "sync" or "flex", "delivery": {"concurrency": 4, "pause_after": 5,
+    "mode": "sync", "flex" (OpenRouter) or "batch" (OpenRouter and Anthropic: about half
+    price, back within a day, cannot be recalled once sent), "delivery": {"concurrency": 4, "pause_after": 5,
     "retries": 2, "timeout_s": 300} (any left out get these defaults)}].
     To change an approved plan, create a new one with `supersedes`."""
     return await _call("POST", "/plans", {

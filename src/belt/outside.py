@@ -85,14 +85,9 @@ async def _exchange(method, url, headers, body, transport, max_bytes) -> tuple[i
         return response.status_code, bytes(raw[:max_bytes])
 
 
-def fetch_json(method: str, url: str, *, deadline_s: float, headers: dict | None = None,
-               body: dict | None = None, transport=None, max_bytes: int = MAX_BYTES,
-               empty_ok: bool = False) -> dict:  # fmt: skip
-    """Send one request and return the JSON object that came back, or raise OutsideError.
-
-    Call it from ordinary (non-async) code only; it runs its own event loop so that the
-    deadline can cut off a read that is still trickling in.
-    """
+def _fetch(method: str, url: str, deadline_s: float, headers, body, transport,
+           max_bytes: int) -> tuple[int, bytes]:  # fmt: skip
+    """One request; the status and the bytes of a 2xx answer, or OutsideError."""
 
     async def within_deadline():
         return await asyncio.wait_for(
@@ -117,6 +112,35 @@ def fetch_json(method: str, url: str, *, deadline_s: float, headers: dict | None
         raise OutsideError(f"answered {status}: {text}", status)
     if not 200 <= status < 300:
         raise OutsideError(f"answered {status}, which is neither success nor a refusal", status)
+    return status, raw
+
+
+def fetch_lines(method: str, url: str, *, deadline_s: float, headers: dict | None = None,
+                transport=None, max_bytes: int = MAX_BYTES) -> list[dict]:  # fmt: skip
+    """As fetch_json, for an answer that is one JSON object on each line. Every line has
+    to be an object: a file that is partly unreadable is not read at all, so half an
+    answer is never taken for the whole."""
+    status, raw = _fetch(method, url, deadline_s, headers, None, transport, max_bytes)
+    found = []
+    for n, line in enumerate(raw.split(b"\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            found.append(parse_object(line))
+        except ValueError as reason:
+            raise OutsideError(f"answered {status} but line {n} is {reason}", status) from None
+    return found
+
+
+def fetch_json(method: str, url: str, *, deadline_s: float, headers: dict | None = None,
+               body: dict | None = None, transport=None, max_bytes: int = MAX_BYTES,
+               empty_ok: bool = False) -> dict:  # fmt: skip
+    """Send one request and return the JSON object that came back, or raise OutsideError.
+
+    Call it from ordinary (non-async) code only; it runs its own event loop so that the
+    deadline can cut off a read that is still trickling in.
+    """
+    status, raw = _fetch(method, url, deadline_s, headers, body, transport, max_bytes)
     if not raw.strip():
         if empty_ok:
             return {}

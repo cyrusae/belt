@@ -146,6 +146,9 @@ Call `list_endpoints` to see which servers of the researcher's own are registere
     {"api_provider": "anthropic", "model": "claude-opus-5-6", "reasoning": {"effort": "low"}}
 
 - No seed, no pin, text only. No prefill: the last message must be from the user.
+- A plan lot with `"mode": "batch"` is sent as a batch at half price. Most batches come
+  back within an hour; one may take up to a day, and cannot be recalled once sent. Use it
+  when nothing is waiting on the answers. `get_run` shows `submitted` while it is out.
 - Current Claude models reject `temperature`, `top_p` and `top_k`. Leave `sampling` out.
 - A model with no price on record cannot be sent to. The estimate will say so.
 
